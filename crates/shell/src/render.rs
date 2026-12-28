@@ -148,6 +148,12 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "switcher" => What::Switcher,
         "windows" => What::Windows("Notes".into()),
+        "desktops" => What::Desktops,
+        "displays" => {
+            st.displays = true;
+            st.screens = vec![os::power::Screen { monitor: 1, name: "LG UltraGear".into(), level: 0.72 }, os::power::Screen { monitor: 2, name: String::new(), level: 0.45 }];
+            What::Quick(Quick::Main)
+        }
         "media-preview" | "media-paused" => {
             let id = "MSEdge";
             st.players.push(os::media::Player { key: 1, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
@@ -207,6 +213,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-language" => What::Menu(Menu::Language),
+        "menu-input-language" => {
+            st.input_langs = vec![
+                os::util::InputLang { hkl: 0x0409_0409, code: "EN".into(), name: "English (United States)".into() },
+                os::util::InputLang { hkl: 0x0401_1801, code: "AR".into(), name: "Arabic (Morocco)".into() },
+                os::util::InputLang { hkl: 0x040C_040C, code: "FR".into(), name: "French (France)".into() },
+            ];
+            What::Menu(Menu::InputLanguage)
+        }
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "tip" => What::Tip("Visual Studio Code".into()),
         "welcome0" => What::Welcome(0),
@@ -226,6 +240,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     "agents" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Working), agent("Release notes", Phase::Working)]),
                     "code" => {}
                     "volume" => st.volume_until = Some(soon),
+                    "lang" => st.lang_until = Some(soon),
                     "timer" => st.timer = Some(Timer { total: 1500, ends: Instant::now() + Duration::from_secs(1112), paused: None, focus: true }),
                     _ => {}
                 }
@@ -608,7 +623,12 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     };
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
-    st.screens = vec![os::power::Screen { monitor: 1, level: 0.7 }];
+    st.input_lang = os::util::InputLang { hkl: 0x0409_0409, code: "EN".into(), name: "English (United States)".into() };
+    st.screens = vec![os::power::Screen { monitor: 1, name: "Display 1".into(), level: 0.7 }];
+    st.desktops = vec![
+        os::desktops::Desktop { id: "1".into(), name: String::new(), wallpaper: String::new(), active: true },
+        os::desktops::Desktop { id: "2".into(), name: String::new(), wallpaper: String::new(), active: false },
+    ];
     st.mode = Some(os::power::Mode::Balanced);
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;

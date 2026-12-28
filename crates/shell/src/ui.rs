@@ -74,6 +74,7 @@ pub mod g {
     pub const HOME: char = '\u{E80F}';
     pub const HIDE: char = '\u{ED1A}';
     pub const WINDOW: char = '\u{E8A7}';
+    pub const DESKTOPS: char = '\u{E7C4}';
     pub const FOCUS: char = '\u{F272}';
     pub const TODO: char = '\u{E9D5}';
     pub const STASH: char = '\u{F0E3}';
@@ -141,6 +142,8 @@ pub enum Drawn {
     Dot(Color),
     /// The mark of Start.
     Mark,
+    /// Virtual desktops button; `Some(n)` shows the active desktop number badge when multiple desktops exist.
+    Desktops(Option<u8>),
 }
 impl PartialEq for Drawn {
     fn eq(&self, o: &Self) -> bool {
@@ -149,6 +152,7 @@ impl PartialEq for Drawn {
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) => true,
+            (Drawn::Desktops(a), Drawn::Desktops(b)) => a == b,
             _ => false,
         }
     }
@@ -278,6 +282,10 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// A thick slider with an icon inside.
     pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {
+        self.slider_labeled(r, value, glyph, None, label, slide);
+    }
+    /// A thick slider with an icon on the left and an optional transient value on the right.
+    pub fn slider_labeled(&mut self, r: Rect, value: f32, glyph: Option<char>, hint: Option<&str>, label: &str, slide: Slide) {
         let v = value.clamp(0.0, 1.0);
         let q = r.h / 2.0;
         self.p.fill(r, q, self.c.track);
@@ -285,6 +293,10 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.p.fill(fill, q, self.c.accent);
         if let Some(gl) = glyph {
             self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
+        }
+        if let Some(text) = hint {
+            let col = if fill.right() >= r.right() - 32.0 { self.c.on_accent } else { self.c.text };
+            self.right(text, rect(r.right() - 58.0, r.y, 46.0, r.h), 12.5, 600, col);
         }
         let s = self.spot(r, label, q, Act::Slide(slide));
         s.role = Role::Slider;
@@ -411,6 +423,15 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
                 let s = r.h * 0.285;
                 let q = rect(r.cx() + if dx < 0.0 { -s - 1.0 } else { 1.0 }, r.cy() + if dy < 0.0 { -s - 1.0 } else { 1.0 }, s, s);
                 p.fill(q, s * 0.38, if dx * dy > 0.0 { c.accent } else { c.accent.mix(c.text, 0.55) });
+            }
+        }
+        Drawn::Desktops(num) => {
+            p.icon(g::DESKTOPS, r, r.h * 0.72, if num.is_some() { c.text } else { c.dim });
+            if let Some(n) = num {
+                let b = r.h * 0.5;
+                let badge = rect(r.right() - b, r.bottom() - b, b, b);
+                p.fill(badge, b / 2.0, c.accent);
+                p.text(&n.to_string(), badge, Ui::style(b * 0.72, 700, c.on_accent, Align::Center));
             }
         }
     }

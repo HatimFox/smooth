@@ -553,3 +553,7 @@ km/h = km/h
 10 s = 10초
 20 s = 20초
 Auto = 자동
+Desktops = 데스크톱
+Desktop {} = 데스크톱 {}
+New desktop = 새 데스크톱
+Display {} = 디스플레이 {}

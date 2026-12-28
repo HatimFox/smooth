@@ -1,7 +1,7 @@
 //! The keys the shell answers instead of Windows. The hook has a thread to itself: whatever the
 //! rest of the program does, typing stays immediate.
 use crate::Post;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -35,6 +35,8 @@ pub enum Key {
     Mute,
     /// A shortcut that belongs to Windows, but Windows did not get to see it. With Shift?
     Native(u16, bool),
+    /// A keyboard shortcut that may have switched the input language.
+    InputLang,
 }
 
 /// Handle standalone Win while leaving Win combinations to Windows.
@@ -314,6 +316,7 @@ fn native(v: VIRTUAL_KEY, shift: bool) -> bool {
 
 thread_local! {
     static STATE: RefCell<(Machine, Option<Post<Key>>)> = RefCell::new((Machine::default(), None));
+    static WIN_SPACE: Cell<bool> = const { Cell::new(false) };
 }
 
 const OURS: usize = 0x534d_4f4f;
@@ -327,10 +330,45 @@ fn mask_key() -> bool {
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: OURS, ..Default::default() } } }
 }
+fn press_ext(v: VIRTUAL_KEY, up: bool) -> INPUT {
+    let flags = if up { KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP } else { KEYEVENTF_EXTENDEDKEY };
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: flags, dwExtraInfo: OURS, ..Default::default() } } }
+}
 /// Press Ctrl+V for the user.
 pub fn paste() {
     unsafe {
         SendInput(&[press(VK_CONTROL, false), press(VK_V, false), press(VK_V, true), press(VK_CONTROL, true)], size_of::<INPUT>() as i32);
+    }
+}
+/// Press Win+Space for the user to switch the input language.
+pub fn switch_input_language() {
+    unsafe {
+        SendInput(&[press_ext(VK_LWIN, false), press(VK_SPACE, false), press(VK_SPACE, true), press_ext(VK_LWIN, true)], size_of::<INPUT>() as i32);
+    }
+}
+/// Press Ctrl+Win+Left or Ctrl+Win+Right to move to an adjacent virtual desktop.
+pub fn desktop_step(right: bool) {
+    let key = if right { VK_RIGHT } else { VK_LEFT };
+    unsafe {
+        SendInput(&[press(VK_LCONTROL, false), press_ext(VK_LWIN, false), press_ext(key, false), press_ext(key, true), press_ext(VK_LWIN, true), press(VK_LCONTROL, true)], size_of::<INPUT>() as i32);
+    }
+}
+/// Press Ctrl+Win+D to create a new virtual desktop.
+pub fn desktop_new() {
+    unsafe {
+        SendInput(&[press(VK_LCONTROL, false), press_ext(VK_LWIN, false), press(VK_D, false), press(VK_D, true), press_ext(VK_LWIN, true), press(VK_LCONTROL, true)], size_of::<INPUT>() as i32);
+    }
+}
+/// Press Ctrl+Win+F4 to close the active virtual desktop.
+pub fn desktop_close() {
+    unsafe {
+        SendInput(&[press(VK_LCONTROL, false), press_ext(VK_LWIN, false), press(VK_F4, false), press(VK_F4, true), press_ext(VK_LWIN, true), press(VK_LCONTROL, true)], size_of::<INPUT>() as i32);
+    }
+}
+/// Press Win+Tab to open Windows Task View.
+pub fn task_view() {
+    unsafe {
+        SendInput(&[press_ext(VK_LWIN, false), press(VK_TAB, false), press(VK_TAB, true), press_ext(VK_LWIN, true)], size_of::<INPUT>() as i32);
     }
 }
 /// Is something held down that would turn Ctrl+V into something else, or Enter, which would repeat?
@@ -362,6 +400,17 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
+                    let lang_chord = if v == VK_SPACE && (m.win || held(VK_LWIN) || held(VK_RWIN)) {
+                        WIN_SPACE.set(true);
+                        true
+                    } else if !down && matches!(v, VK_LWIN | VK_RWIN) && WIN_SPACE.replace(false) {
+                        true
+                    } else {
+                        !down
+                            && (matches!(v, VK_LSHIFT | VK_RSHIFT | VK_SHIFT) && (m.alt || held(VK_MENU) || held(VK_CONTROL))
+                                || matches!(v, VK_LMENU | VK_RMENU | VK_MENU) && (m.shift || held(VK_SHIFT))
+                                || matches!(v, VK_LCONTROL | VK_RCONTROL | VK_CONTROL) && (m.shift || held(VK_SHIFT)))
+                    };
                     m.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) }, k.time);
                     if on.switching && !m.alt && !held(VK_MENU) {
                         // Alt was released where we could not see it.
@@ -374,12 +423,16 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     if v.key == Some(Key::Native(VK_S.0, true)) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
-                    if let (Some(key), Some(p)) = (v.key, post.as_ref()) {
-                        // Before the shell gets to it, so the next key already goes to the switcher.
-                        if matches!(key, Key::Switch(_)) {
-                            SWITCHING.store(true, Relaxed);
+                    if let Some(p) = post.as_ref() {
+                        if let Some(key) = v.key {
+                            // Before the shell gets to it, so the next key already goes to the switcher.
+                            if matches!(key, Key::Switch(_)) {
+                                SWITCHING.store(true, Relaxed);
+                            }
+                            p(key);
+                        } else if lang_chord && !v.swallow {
+                            p(Key::InputLang);
                         }
-                        p(key);
                     }
                     v
                 });

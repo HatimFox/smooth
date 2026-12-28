@@ -13,8 +13,101 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
 use windows::Graphics::Effects::IGraphicsEffectSource;
+use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
+
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct PathSource(ID2D1PathGeometry);
+
+impl IGeometrySource2D_Impl for PathSource_Impl {}
+impl IGeometrySource2DInterop_Impl for PathSource_Impl {
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
+        self.0.cast()
+    }
+    fn TryGetGeometryUsingFactory(&self, _: windows_core::Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
+        self.0.cast()
+    }
+}
+
+/// Geometry of horizontally connected liquid ("gooey") cards in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gooey {
+    pub count: usize,
+    pub card_w: f32,
+    pub card_h: f32,
+    pub gap: f32,
+    pub radius: f32,
+    pub pinch: f32,
+}
+
+fn build_gooey_path(factory: &ID2D1Factory1, g: Gooey, inset: f32) -> Result<ID2D1PathGeometry> {
+    let n = g.count.max(1);
+    let w = g.card_w;
+    let h = g.card_h;
+    let gap = g.gap;
+    let total_w = n as f32 * w + (n - 1) as f32 * gap;
+    let r = (g.radius.min(w * 0.4).min(h * 0.4) - inset).max(1.0);
+    let k = g.radius.min(w * 0.25);
+    let pinch = g.pinch.min(h * 0.35);
+    let top = inset;
+    let bot = h - inset;
+    let left = inset;
+    let right = total_w - inset;
+    let p_top = pinch + inset;
+    let p_bot = h - pinch - inset;
+    let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
+    let arc = |x: f32, y: f32| D2D1_ARC_SEGMENT {
+        point: pt(x, y),
+        size: D2D_SIZE_F { width: r, height: r },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    };
+    unsafe {
+        let geo = factory.CreatePathGeometry()?;
+        let sink = geo.Open()?;
+        sink.BeginFigure(pt(left + r, top), D2D1_FIGURE_BEGIN_FILLED);
+        for i in 0..n {
+            let li = i as f32 * (w + gap);
+            let ri = li + w;
+            if i + 1 < n {
+                let m = ri + gap * 0.5;
+                let dx = k + gap * 0.5;
+                sink.AddLine(pt(ri - k, top));
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(ri - k + dx * 0.58, top), point2: pt(m - dx * 0.42, p_top), point3: pt(m, p_top) });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(m + dx * 0.42, p_top), point2: pt(ri + gap + k - dx * 0.58, top), point3: pt(ri + gap + k, top) });
+            } else {
+                sink.AddLine(pt(right - r, top));
+            }
+        }
+        sink.AddArc(&arc(right, top + r));
+        sink.AddLine(pt(right, bot - r));
+        sink.AddArc(&arc(right - r, bot));
+        for i in (0..n).rev() {
+            let li = i as f32 * (w + gap);
+            if i > 0 {
+                let prev_ri = (i - 1) as f32 * (w + gap) + w;
+                let m = prev_ri + gap * 0.5;
+                let dx = k + gap * 0.5;
+                sink.AddLine(pt(li + k, bot));
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(li + k - dx * 0.58, bot), point2: pt(m + dx * 0.42, p_bot), point3: pt(m, p_bot) });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(m - dx * 0.42, p_bot), point2: pt(prev_ri - k + dx * 0.58, bot), point3: pt(prev_ri - k, bot) });
+            } else {
+                sink.AddLine(pt(left + r, bot));
+            }
+        }
+        sink.AddArc(&arc(left, bot - r));
+        sink.AddLine(pt(left, top + r));
+        sink.AddArc(&arc(left + r, top));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geo.into())
+    }
+}
 
 pub fn ui_color(c: Color) -> windows::UI::Color {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -90,6 +183,9 @@ pub struct Glass {
     gfx: Rc<Gfx>,
     pub root: ContainerVisual,
     props: CompositionPropertySet,
+    body: ContainerVisual,
+    rect_geo: CompositionRoundedRectangleGeometry,
+    rim_geo: CompositionRoundedRectangleGeometry,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     shadow: SpriteVisual,
@@ -106,6 +202,7 @@ pub struct Glass {
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
+    gooey: Cell<Option<Gooey>>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -168,6 +265,9 @@ impl Glass {
             gfx: gfx.clone(),
             root,
             props,
+            body,
+            rect_geo: geo,
+            rim_geo: line,
             backdrop,
             tint,
             shadow,
@@ -181,7 +281,42 @@ impl Glass {
             lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
+            gooey: Cell::new(None),
         })
+    }
+
+    /// Clip the glass backdrop, tint, content and rim to a liquid-connected multi-card silhouette
+    /// (or restore the standard rounded rectangle when `None`).
+    pub fn set_gooey(&self, spec: Option<Gooey>) -> Result<()> {
+        if self.gooey.get() == spec {
+            return Ok(());
+        }
+        let c = &self.gfx.compositor;
+        let shape = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+        match spec {
+            Some(g) if g.count >= 2 => {
+                let clip_src: IGeometrySource2D = PathSource(build_gooey_path(&self.gfx.factory, g, 0.0)?).into();
+                let clip_geo = c.CreatePathGeometryWithPath(&CompositionPath::Create(&clip_src)?)?;
+                let clip = c.CreateGeometricClipWithGeometry(&clip_geo)?;
+                clip.StartAnimation(h!("Offset"), &self.expr(h!("Vector2(g.px - g.w * g.ax, g.py - g.h * g.ay)"))?)?;
+                self.body.SetClip(&clip)?;
+
+                let rim_src: IGeometrySource2D = PathSource(build_gooey_path(&self.gfx.factory, g, 0.5)?).into();
+                let rim_geo = c.CreatePathGeometryWithPath(&CompositionPath::Create(&rim_src)?)?;
+                shape.SetGeometry(&rim_geo)?;
+                shape.StartAnimation(h!("Offset"), &self.expr(h!("Vector2(g.px - g.w * g.ax, g.py - g.h * g.ay)"))?)?;
+                self.shadow.SetIsVisible(false)?;
+            }
+            _ => {
+                self.body.SetClip(&c.CreateGeometricClipWithGeometry(&self.rect_geo)?)?;
+                shape.StopAnimation(h!("Offset"))?;
+                shape.SetOffset(Vector2::default())?;
+                shape.SetGeometry(&self.rim_geo)?;
+                self.shadow.SetIsVisible(true)?;
+            }
+        }
+        self.gooey.set(spec);
+        Ok(())
     }
 
     /// For glass that lies on other glass. The live backdrop only knows what is behind the window, so

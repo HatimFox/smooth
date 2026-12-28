@@ -411,6 +411,12 @@ impl Overlay {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
+                What::Menu(Menu::InputLanguage) => {
+                    let left = p.from.x - s.0 - 8.0;
+                    let x = if left >= 12.0 { left } else { p.from.x };
+                    let y = (p.from.y - s.1).clamp(12.0, (cx.ctx.h - s.1 - 12.0).max(12.0));
+                    rect(x.clamp(12.0, (cx.ctx.w - s.0 - 12.0).max(12.0)), y, s.0, s.1)
+                }
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),

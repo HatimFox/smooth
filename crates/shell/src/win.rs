@@ -45,6 +45,8 @@ pub enum Ev {
     Char(char),
     Ime(Ime),
     Active(isize, bool),
+    /// The window's input language changed (`WM_INPUTLANGCHANGE`).
+    InputLang,
     /// The shell hook: code and window.
     Shell(u32, isize),
     Clipboard,
@@ -90,10 +92,13 @@ pub const STRIP: u32 = WM_APP + 2;
 
 pub fn push(e: Ev) {
     QUEUE.with_borrow_mut(|q| {
-        if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
-            if a == b {
-                q.pop_back();
-            }
+        let same = match (&e, q.back()) {
+            (Ev::Move(a, ..), Some(Ev::Move(b, ..))) => a == b,
+            (Ev::Drag(a, Some(_)), Some(Ev::Drag(b, Some(_)))) => a == b,
+            _ => false,
+        };
+        if same {
+            q.pop_back();
         }
         q.push_back(e);
     });
@@ -239,6 +244,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_ACTIVATE => {
                 push(Ev::Active(me, w.0 & 0xffff != WA_INACTIVE as usize));
                 // This is what gives the window the keyboard.
+                return DefWindowProcW(h, m, w, l);
+            }
+            WM_INPUTLANGCHANGE => {
+                push(Ev::InputLang);
                 return DefWindowProcW(h, m, w, l);
             }
             WM_CLIPBOARDUPDATE => push(Ev::Clipboard),

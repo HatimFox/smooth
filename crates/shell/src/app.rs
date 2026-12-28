@@ -83,6 +83,12 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// Re-read the active keyboard layout after a shortcut or switch request.
+    InputLang,
+    /// Hide the temporary percentage inside Quick settings sliders.
+    SliderHint,
+    /// Pointer rested over an app, window preview, or desktop while dragging from another program.
+    DragHover,
 }
 
 struct TrayMenu {
@@ -233,6 +239,12 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Previous `HKL`, target window, and whether a `Win+Space` fallback is allowed.
+    lang_pending: Option<(isize, isize, bool)>,
+    /// One extra check after a shortcut whose commit lags slightly behind the key event.
+    lang_recheck: bool,
+    /// Spring-loaded target currently hovered during an external OLE drag, with its latest anchor rect.
+    pub drag_target: Option<(crate::input::DragTarget, Rect)>,
     quit: bool,
 }
 
@@ -256,6 +268,7 @@ impl App {
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
         st.user = util::user_name();
+        st.avatar = util::user_picture().and_then(|p| os::image::load(p.to_str()?, 96).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
         st.todos = store::load(&file("todos.json"));
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
@@ -330,6 +343,9 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            lang_pending: None,
+            lang_recheck: false,
+            drag_target: None,
             quit: false,
         };
         a.tidy();
@@ -346,10 +362,12 @@ impl App {
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
+        os::desktops::watch(a.link.post(Msg::Desktops));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         a.refresh_apps();
         a.wallpaper();
         a.power();
+        a.refresh_input_lang();
         let now = Instant::now();
         for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
@@ -521,10 +539,15 @@ impl App {
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [self.st.volume_until, self.st.lang_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
+        }
+        let hints = [self.st.volume_hint, self.st.brightness_hint];
+        if let Some(t) = hints.into_iter().flatten().min() {
+            self.cancel(Tick::SliderHint);
+            self.at(Tick::SliderHint, t);
         }
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
@@ -588,6 +611,9 @@ impl App {
                     }
                 }
                 self.shot_expires();
+                if self.st.lang_until.is_some_and(|t| t <= now) {
+                    self.st.lang_until = None;
+                }
                 self.dirty |= topic::PILL | topic::NOTES;
             }
             Tick::Paste => self.go_on_pasting(),
@@ -608,6 +634,7 @@ impl App {
             Tick::Haul => self.haul(),
             Tick::Look => {
                 self.look_around();
+                self.refresh_input_lang();
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover_again(),
@@ -714,6 +741,29 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::InputLang => {
+                let changed = self.refresh_input_lang();
+                if let Some((prev, target, fallback)) = self.lang_pending.take() {
+                    if util::input_hkl(target) == prev && fallback && !self.run.hands_off && self.shown.panel.is_none() && !keys::busy() {
+                        keys::switch_input_language();
+                        self.lang_recheck = true;
+                        self.later(Tick::InputLang, 120);
+                    }
+                } else if !changed && std::mem::take(&mut self.lang_recheck) {
+                    self.later(Tick::InputLang, 150);
+                }
+            }
+            Tick::SliderHint => {
+                let now = Instant::now();
+                if self.st.volume_hint.is_some_and(|t| t <= now) {
+                    self.st.volume_hint = None;
+                }
+                if self.st.brightness_hint.is_some_and(|t| t <= now) {
+                    self.st.brightness_hint = None;
+                }
+                self.dirty |= topic::SOUND;
+            }
+            Tick::DragHover => self.drag_hover(),
         }
     }
 
@@ -726,6 +776,7 @@ impl App {
                     return;
                 }
                 self.active = on;
+                self.refresh_input_lang();
                 if self.tray_menu.is_some() {
                     self.tray_foreground(false);
                     return;
@@ -749,6 +800,9 @@ impl App {
                     }
                 }
             }
+            Ev::InputLang => {
+                self.refresh_input_lang();
+            }
             Ev::Shell(code, h) => self.shell(code, h),
             Ev::Clipboard => {
                 if self.st.cfg.feeds.clipboard {
@@ -766,7 +820,10 @@ impl App {
                     self.look();
                     self.restyle();
                     self.wallpaper();
+                } else {
+                    smooth_core::i18n::set_typed(&util::typed_languages());
                 }
+                self.refresh_input_lang();
                 self.after(Tick::Display, 400);
             }
             Ev::Display => self.after(Tick::Display, 400),
@@ -912,6 +969,7 @@ impl App {
             self.dirty |= topic::APPS;
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
+        self.refresh_input_lang();
     }
 
     pub fn message(&mut self, m: Msg) {
@@ -965,6 +1023,9 @@ impl App {
             }
             Msg::Screens(v) => {
                 if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+                    if v.len() <= 1 {
+                        st.displays = false;
+                    }
                     st.screens = v;
                     self.dirty |= topic::SOUND;
                 }
@@ -979,11 +1040,19 @@ impl App {
                 st.in_use = v;
                 self.dirty |= topic::PRIVACY;
             }
+            Msg::Desktops(v) => {
+                if st.desktops != v {
+                    st.desktops = v;
+                    self.dirty |= topic::DESKTOPS;
+                    self.after(Tick::Windows, 80);
+                }
+            }
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
+                self.refresh_input_lang();
                 if self.game {
                     self.after(Tick::Windows, 40);
                 }
@@ -1543,7 +1612,7 @@ impl App {
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now);
-        st.volume_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
+        st.volume_until.is_some_and(|t| t > now) || st.lang_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -1630,7 +1699,7 @@ impl App {
             What::Widget(i) => *i,
             What::Weather | What::Quick(_) => Island::Status,
             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
-            What::Windows(_) => Island::Apps,
+            What::Windows(_) | What::Desktops => Island::Apps,
             _ => Island::Pill,
         };
         let from = from.or_else(|| {
@@ -1692,6 +1761,9 @@ impl App {
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
         self.st.mixer = false;
+        self.st.displays = false;
+        self.st.volume_hint = None;
+        self.st.brightness_hint = None;
         let watch = matches!(w, What::Quick(Quick::Sound));
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
@@ -1719,9 +1791,14 @@ impl App {
                     }
                     Quick::Main => {
                         let _ = self.to.net.send(net::Cmd::Refresh);
+                        self.refresh_input_lang();
                     }
                     _ => {}
                 }
+            }
+            What::Desktops => {
+                self.st.desktops = os::desktops::list();
+                self.dirty |= topic::DESKTOPS;
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
@@ -2234,6 +2311,62 @@ impl App {
     /// Whose keyboard it was before a panel took it, or 0.
     pub fn before(&self) -> isize {
         self.before
+    }
+    fn is_own_window(&self, h: isize) -> bool {
+        h != 0 && (h == self.host || self.screens.iter().any(|s| s.input == h))
+    }
+    fn input_lang_target(&self) -> isize {
+        let fg = wins::foreground();
+        if self.is_own_window(fg) && self.st.field.is_none() && self.before != 0 && wins::exists(self.before) {
+            self.before
+        } else {
+            fg
+        }
+    }
+    pub fn refresh_input_lang(&mut self) -> bool {
+        let target = self.input_lang_target();
+        let hkl = util::input_hkl(target);
+        if hkl == self.st.input_lang.hkl && !self.st.input_lang.code.is_empty() {
+            return false;
+        }
+        let had = !self.st.input_lang.code.is_empty();
+        let lang = util::input_language(target);
+        if lang != self.st.input_lang {
+            self.st.input_lang = lang;
+            if had && !self.st.input_lang.code.is_empty() {
+                self.st.lang_until = Some(Instant::now() + Duration::from_millis(1500));
+                self.dirty |= topic::PILL;
+            }
+            self.dirty |= topic::INPUT_LANG;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn note_input_lang(&mut self) {
+        self.lang_recheck = true;
+        self.after(Tick::InputLang, 50);
+    }
+    pub fn next_input_language(&mut self) {
+        let fg = wins::foreground();
+        let target = self.input_lang_target();
+        let also = (fg != 0 && fg != target && self.is_own_window(fg)).then_some(fg);
+        if let Some(prev) = util::next_input_language(target, also) {
+            let fallback = self.shown.panel.is_none() && !self.is_own_window(target);
+            self.lang_pending = Some((prev, target, fallback));
+            self.lang_recheck = false;
+            self.later(Tick::InputLang, 70);
+        }
+    }
+    pub fn set_input_language(&mut self, hkl: isize) {
+        let fg = wins::foreground();
+        let target = self.input_lang_target();
+        let also = (fg != 0 && fg != target && self.is_own_window(fg)).then_some(fg);
+        if let Some(prev) = util::set_input_language(target, also, hkl) {
+            self.lang_pending = Some((prev, target, false));
+            self.lang_recheck = false;
+            self.later(Tick::InputLang, 70);
+        }
     }
 }
 

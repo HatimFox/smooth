@@ -35,6 +35,7 @@ pub enum What {
     Update,
     Switcher,
     Quick(Quick),
+    Desktops,
     Widget(Island),
     Weather,
     /// The windows of one app.
@@ -68,6 +69,8 @@ pub enum Menu {
     Power,
     /// The languages to choose from.
     Language,
+    /// Installed keyboard input languages to choose from.
+    InputLanguage,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
@@ -121,7 +124,8 @@ pub enum Field {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slide {
     Volume,
-    Brightness(isize),
+    /// `None` adjusts every monitor together; `Some(id)` adjusts one monitor.
+    Brightness(Option<isize>),
     App(String),
     Seek,
     Tint,
@@ -172,6 +176,10 @@ pub enum Act {
     EndProcess(u32),
     Window(isize),
     ShowDesktop,
+    DesktopSwitch(usize),
+    DesktopNew,
+    DesktopClose(usize),
+    TaskView,
     CloseWindow(isize),
     Media(os::media::Cmd),
     Timer(i64),
@@ -211,6 +219,7 @@ pub enum Act {
     Disconnect,
     Output(String),
     Mixer,
+    Displays,
     Mute,
     MuteApp(String, bool),
     Mode(os::power::Mode),
@@ -230,6 +239,8 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    NextInputLanguage,
+    SetInputLanguage(isize),
     Quit,
     RestartExplorer,
 }
@@ -335,6 +346,7 @@ pub enum Pill {
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
     Volume,
+    InputLang,
     Toast,
     Shot,
     Code,
@@ -354,6 +366,7 @@ pub struct State {
     /// Local time in seconds.
     pub now: i64,
     pub user: String,
+    pub avatar: Option<Rc<Bitmap>>,
 
     pub apps: Vec<os::apps::App>,
     pub wins: Vec<os::wins::Win>,
@@ -376,12 +389,18 @@ pub struct State {
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
     pub mixer: bool,
+    pub displays: bool,
+    pub volume_hint: Option<Instant>,
+    pub brightness_hint: Option<Instant>,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
+    pub desktops: Vec<os::desktops::Desktop>,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
+    pub input_lang: os::util::InputLang,
+    pub input_langs: Vec<os::util::InputLang>,
 
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
@@ -396,6 +415,7 @@ pub struct State {
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
+    pub lang_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
 
     pub weather: Option<Weather>,
@@ -447,6 +467,7 @@ impl State {
             accent,
             now,
             user: String::new(),
+            avatar: None,
             apps: vec![],
             wins: vec![],
             owner: Default::default(),
@@ -466,12 +487,18 @@ impl State {
             levels: Default::default(),
             sound: Default::default(),
             mixer: false,
+            displays: false,
+            volume_hint: None,
+            brightness_hint: None,
             net: Default::default(),
             battery: None,
             screens: vec![],
+            desktops: vec![],
             mode: None,
             plans: vec![],
             in_use: Default::default(),
+            input_lang: Default::default(),
+            input_langs: vec![],
             stats: Default::default(),
             cpu: Default::default(),
             traffic: Default::default(),
@@ -482,6 +509,7 @@ impl State {
             code: None,
             shot: None,
             volume_until: None,
+            lang_until: None,
             tray: vec![],
             weather: None,
             towns: vec![],
@@ -597,6 +625,8 @@ impl State {
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
+        } else if self.lang_until.is_some_and(|t| t > now) && !self.input_lang.code.is_empty() {
+            Pill::InputLang
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
             Pill::Shot

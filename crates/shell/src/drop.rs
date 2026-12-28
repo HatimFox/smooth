@@ -3,13 +3,16 @@ use crate::win::{push, Ev};
 use smooth_platform::clipboard;
 use smooth_platform::util::hwnd;
 use std::cell::Cell;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::*;
+
+/// Set by the shell while a drag hovers over a place that accepts drops (the pill / stash).
+pub static CAN_DROP: AtomicBool = AtomicBool::new(false);
 
 #[implement(IDropTarget)]
 struct Target {
@@ -42,7 +45,7 @@ fn text(d: &IDataObject) -> Option<String> {
 
 impl Target {
     fn effect(&self) -> DROPEFFECT {
-        if self.good.get() {
+        if self.good.get() && CAN_DROP.load(Relaxed) {
             DROPEFFECT_COPY
         } else {
             DROPEFFECT_NONE
@@ -59,9 +62,7 @@ impl IDropTarget_Impl for Target_Impl {
                 let _ = h.DragEnter(hwnd(self.win), d, &POINT { x: pt.x, y: pt.y }, self.effect());
             }
         }
-        if self.good.get() {
-            push(Ev::Drag(self.win, Some((pt.x, pt.y))));
-        }
+        push(Ev::Drag(self.win, Some((pt.x, pt.y))));
         Ok(())
     }
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
@@ -71,34 +72,38 @@ impl IDropTarget_Impl for Target_Impl {
                 let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, self.effect());
             }
         }
-        if self.good.get() {
-            push(Ev::Drag(self.win, Some((pt.x, pt.y))));
-        }
+        push(Ev::Drag(self.win, Some((pt.x, pt.y))));
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
+        CAN_DROP.store(false, Relaxed);
         if let Some(h) = &self.helper {
             unsafe {
                 let _ = h.DragLeave();
             }
         }
-        if self.good.get() {
-            push(Ev::Drag(self.win, None));
-        }
+        push(Ev::Drag(self.win, None));
         Ok(())
     }
     fn Drop(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
-        unsafe { *out = self.effect() };
-        if let Some(d) = d.as_ref().filter(|_| self.good.get()) {
+        let eff = self.effect();
+        unsafe { *out = eff };
+        if let Some(d) = d.as_ref().filter(|_| eff != DROPEFFECT_NONE) {
             if let Some(h) = &self.helper {
                 unsafe {
-                    let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, self.effect());
+                    let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, eff);
                 }
             }
             let f = files(d);
             let t = if f.is_empty() { text(d) } else { None };
             push(Ev::Drop(self.win, f, t));
+        } else if let Some(h) = &self.helper {
+            unsafe {
+                let _ = h.DragLeave();
+            }
         }
+        CAN_DROP.store(false, Relaxed);
+        push(Ev::Drag(self.win, None));
         Ok(())
     }
 }

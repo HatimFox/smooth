@@ -16,6 +16,7 @@ pub const PILL_H: f32 = 46.0;
 pub const SLOT: f32 = 42.0;
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
+const DESKTOPS: &str = "desktops:";
 /// The picture of a screenshot in the pill.
 const SHOT_H: f32 = 34.0;
 const SHOT_GAP: f32 = 6.0;
@@ -48,6 +49,10 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     fn sized(&mut self, s: &str, like: &str, size: f32, weight: u16, col: Color) {
         let w = self.sh.measure(s, size, weight, None).0.max(self.sh.measure(like, size, weight, None).0).ceil() + 1.0;
         self.add(w, |ui, r| ui.text(s, r, size, weight, col));
+    }
+    fn centered(&mut self, s: &str, like: &str, size: f32, weight: u16, col: Color) {
+        let w = self.sh.measure(s, size, weight, None).0.max(self.sh.measure(like, size, weight, None).0).ceil() + 1.0;
+        self.add(w, |ui, r| ui.center(s, r, size, weight, col));
     }
     fn icon(&mut self, glyph: char, size: f32, col: Color) {
         self.add(size + 2.0, |ui, r| ui.p.icon(glyph, r, size, col));
@@ -128,6 +133,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
+            Pill::InputLang => (tr("Language").into(), Act::NextInputLanguage),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
@@ -289,6 +295,15 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.gap(5.0);
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
+            }
+            if !st.input_lang.code.is_empty() {
+                let detail = if st.input_lang.name.is_empty() { st.input_lang.code.clone() } else { st.input_lang.name.clone() };
+                chunk(f, tr("Language"), detail.clone(), Act::NextInputLanguage, &mut |f| {
+                    f.centered(&st.input_lang.code, "EN", 12.5, 600, c.text);
+                });
+                if let Some(s) = f.ui.as_mut().and_then(|ui| ui.out.spots.last_mut()) {
+                    s.tip = Some(detail);
+                }
             }
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
@@ -466,6 +481,17 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
+    });
+    f.add(SLOT, |ui, r| {
+        let a = r.center(36.0, 32.0);
+        let active = st.desktops.iter().position(|d| d.active).unwrap_or(0);
+        let tip = st.desktops.get(active).filter(|d| !d.name.is_empty()).map(|d| d.name.clone()).unwrap_or_else(|| tr("Desktop {}").replace("{}", &(active + 1).to_string()));
+        let num = (st.desktops.len() > 1).then_some((active + 1).min(99) as u8);
+        ui.out.sprites.push(Sprite { key: DESKTOPS.into(), r: a.center(icon, icon), draw: Drawn::Desktops(num), magnify: true });
+        let s = ui.spot(a, tr("Desktops"), 11.0, Act::Toggle(What::Desktops));
+        s.alt = Act::TaskView;
+        s.tip = Some(tip);
+        s.pic = Some(DESKTOPS.into());
     });
     let tasks = st.tasks_on(ctx.monitor);
     let n = tasks.len().min(ctx.apps);
@@ -703,6 +729,25 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(10.0);
             f.icon(if k.copied { g::CHECK } else { g::COPY }, 14.0, if k.copied { c.good } else { c.dim });
             f.gap(18.0);
+        }
+        Pill::InputLang => {
+            f.gap(14.0);
+            f.icon(g::KEYBOARD, 16.0, c.accent);
+            f.gap(10.0);
+            let code = &st.input_lang.code;
+            let name = &st.input_lang.name;
+            let badge_w = f.sh.measure(code, 13.0, 700, None).0.max(20.0).ceil() + 14.0;
+            f.add(badge_w, |ui, r| {
+                let q = r.center(badge_w, 26.0);
+                ui.p.fill(q, 13.0, c.accent.alpha(0.22));
+                ui.center(code, q, 13.0, 700, c.accent);
+            });
+            if !name.is_empty() {
+                f.gap(10.0);
+                let w = f.sh.measure(name, 13.0, 600, None).0.min(200.0).ceil() + 2.0;
+                f.add(w, |ui, r| ui.text(name, r, 13.0, 600, c.text));
+            }
+            f.gap(16.0);
         }
         Pill::Volume => {
             let v = if st.sound.muted { 0.0 } else { st.sound.volume };

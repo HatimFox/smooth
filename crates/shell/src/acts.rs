@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, desktops, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 
@@ -44,7 +44,18 @@ impl App {
                 if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i))) {
                     self.close(false);
                 }
-                self.open_menu(What::Menu(m), at.monitor, at.x, at.y)
+                if m == Menu::InputLanguage {
+                    if self.shown.menu.as_ref().is_some_and(|p| p.what == What::Menu(Menu::InputLanguage)) {
+                        self.close_menu();
+                        return;
+                    }
+                    self.st.input_langs = util::input_languages();
+                    self.refresh_input_lang();
+                    // Align beside the left edge of Quick settings.
+                    self.open_menu(What::Menu(m), at.monitor, at.from.x - 16.0, at.from.bottom() + 19.0);
+                } else {
+                    self.open_menu(What::Menu(m), at.monitor, at.x, at.y);
+                }
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
@@ -56,7 +67,7 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps) | What::Desktops)).then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
@@ -129,6 +140,31 @@ impl App {
                 wins::activate(h);
             }
             Act::ShowDesktop => self.show_desktop(),
+            Act::DesktopSwitch(to) => {
+                let from = self.st.desktops.iter().position(|d| d.active).unwrap_or(0);
+                self.close(false);
+                if from != to {
+                    desktops::switch(from, to);
+                    self.after(Tick::Windows, 180);
+                }
+            }
+            Act::DesktopNew => {
+                self.close(false);
+                desktops::create();
+                self.after(Tick::Windows, 220);
+            }
+            Act::DesktopClose(target) => {
+                if self.st.desktops.len() > 1 {
+                    let from = self.st.desktops.iter().position(|d| d.active).unwrap_or(0);
+                    self.close(false);
+                    desktops::close(from, target);
+                    self.after(Tick::Windows, 250);
+                }
+            }
+            Act::TaskView => {
+                self.close(false);
+                desktops::task_view();
+            }
             Act::CloseWindow(h) => {
                 wins::close(h);
                 self.st.wins.retain(|x| x.hwnd != h);
@@ -305,7 +341,18 @@ impl App {
             }
             Act::Mixer => {
                 self.st.mixer ^= true;
+                if self.st.mixer {
+                    self.st.displays = false;
+                }
                 let _ = self.to.audio.send(audio::Cmd::Watch(self.st.mixer));
+                self.dirty |= topic::SOUND;
+            }
+            Act::Displays => {
+                self.st.displays ^= true;
+                if self.st.displays {
+                    self.st.mixer = false;
+                    let _ = self.to.audio.send(audio::Cmd::Watch(false));
+                }
                 self.dirty |= topic::SOUND;
             }
             Act::Mute => {
@@ -410,6 +457,8 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::NextInputLanguage => self.next_input_language(),
+            Act::SetInputLanguage(hkl) => self.set_input_language(hkl),
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
@@ -467,7 +516,7 @@ impl App {
         self.poke(id, Poke::Hop(STEP));
         wins::activate(w);
     }
-    fn launch(&mut self, id: String, admin: bool) {
+    pub fn launch(&mut self, id: String, admin: bool) {
         self.expect();
         self.close(false);
         self.starts(&id);

@@ -1,0 +1,71 @@
+//! Small pure calculations shared by Quick settings, Start, and wheel controls.
+
+/// Mean brightness across all connected displays, or `None` if no controllable displays exist.
+pub fn average_brightness(levels: &[f32]) -> Option<f32> {
+    (!levels.is_empty()).then(|| levels.iter().sum::<f32>() / levels.len() as f32)
+}
+
+/// Accumulates mouse wheel deltas and returns whole steps of `notch`, resetting on direction reversal.
+pub fn wheel_steps(accum: &mut i32, delta: i32, notch: i32) -> i32 {
+    if notch <= 0 || delta == 0 {
+        return 0;
+    }
+    if *accum != 0 && accum.signum() != delta.signum() {
+        *accum = 0;
+    }
+    *accum += delta;
+    let steps = *accum / notch;
+    *accum -= steps * notch;
+    steps
+}
+
+/// Applies `steps` increments of `step` to a normalized `[0.0, 1.0]` slider value.
+pub fn step_value(current: f32, steps: i32, step: f32) -> f32 {
+    (current + steps as f32 * step).clamp(0.0, 1.0)
+}
+
+/// Prefers the user's configured display name from settings, falling back to the system account name.
+pub fn display_name<'a>(configured: &'a str, system_user: &'a str) -> &'a str {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        trimmed
+    } else {
+        system_user
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn averages_brightness_across_multiple_displays() {
+        assert_eq!(average_brightness(&[]), None);
+        assert_eq!(average_brightness(&[0.5]), Some(0.5));
+        assert!((average_brightness(&[0.5, 0.3]).unwrap() - 0.4).abs() < 1e-6);
+        assert!((average_brightness(&[0.2, 0.6, 1.0]).unwrap() - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wheel_steps_handle_fine_scroll_and_direction_reversal() {
+        let mut acc = 0;
+        assert_eq!(wheel_steps(&mut acc, 30, 60), 0);
+        assert_eq!(wheel_steps(&mut acc, 30, 60), 1);
+        assert_eq!(acc, 0);
+        // Reversing direction discards stale partial scroll in the old direction.
+        assert_eq!(wheel_steps(&mut acc, 45, 60), 0);
+        assert_eq!(wheel_steps(&mut acc, -60, 60), -1);
+        assert_eq!(acc, 0);
+        assert_eq!(wheel_steps(&mut acc, 120, 60), 2);
+        assert!((step_value(0.98, 2, 0.025) - 1.0).abs() < 1e-6);
+        assert!((step_value(0.01, -2, 0.025) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn configured_name_takes_priority_over_system_username() {
+        assert_eq!(display_name("Hatim Taalaby", "hatim"), "Hatim Taalaby");
+        assert_eq!(display_name("  Hatim  ", "hatim"), "Hatim");
+        assert_eq!(display_name("   ", "hatim"), "hatim");
+        assert_eq!(display_name("", "Hatim Taalaby"), "Hatim Taalaby");
+    }
+}

@@ -6,6 +6,7 @@ use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
 use smooth_platform::power::Mode;
 use std::rc::Rc;
+use std::time::Instant;
 
 const W: f32 = 384.0;
 const PAD: f32 = 16.0;
@@ -35,25 +36,26 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     s.tip = Some(tip);
     ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
 }
-fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
-    st.screens.iter().find(|s| s.monitor == ctx.monitor)
+fn brightness(st: &State) -> Option<f32> {
+    let levels: Vec<f32> = st.screens.iter().map(|s| s.level).collect();
+    smooth_core::controls::average_brightness(&levels)
 }
 
 #[test]
-fn brightness_never_controls_a_different_screen() {
+fn brightness_averages_connected_screens() {
     let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
     let mut st = State::new(Default::default(), look);
-    let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
-    st.screens.push(smooth_platform::power::Screen { monitor: 2, level: 0.5 });
-    assert!(brightness(&st, ctx).is_none());
-    st.screens.push(smooth_platform::power::Screen { monitor: 1, level: 0.3 });
-    assert_eq!(brightness(&st, ctx).unwrap().level, 0.3);
+    assert!(brightness(&st).is_none());
+    st.screens.push(smooth_platform::power::Screen { monitor: 2, name: "A".into(), level: 0.5 });
+    assert_eq!(brightness(&st), Some(0.5));
+    st.screens.push(smooth_platform::power::Screen { monitor: 1, name: "B".into(), level: 0.3 });
+    assert!((brightness(&st).unwrap() - 0.4).abs() < 1e-6);
 }
 
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
-            let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
+            let sliders = 1.0 + brightness(st).is_some() as u8 as f32;
             let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
             PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
         }
@@ -188,14 +190,27 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), plan, saver, Act::Open(What::Quick(Quick::Power)), Some(Act::Open(What::Quick(Quick::Power))));
     a.cut_top(12.0);
-    if let Some(s) = brightness(st, ui.ctx) {
-        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
+    let now = Instant::now();
+    if let Some(level) = brightness(st) {
+        let mut light = a.cut_top(38.0);
+        if st.screens.len() > 1 {
+            let button = light.cut_right(38.0);
+            light.cut_right(6.0);
+            let label = tr("Brightness");
+            let toggle = ui.icon_button(button, if st.displays { g::UP } else { g::DOWN }, label, Act::Displays);
+            toggle.role = Role::Toggle(st.displays);
+            toggle.tip = Some(label.into());
+        }
+        let hint = st.brightness_hint.is_some_and(|t| t > now).then(|| percent(level));
+        ui.slider_labeled(light, level, Some(g::SUN), hint.as_deref(), tr("Brightness"), Slide::Brightness(None));
         a.cut_top(10.0);
     }
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
     volume.cut_right(6.0);
-    ui.slider(volume, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+    let vol = if st.sound.muted { 0.0 } else { st.sound.volume };
+    let vol_hint = st.volume_hint.is_some_and(|t| t > now).then(|| percent(vol));
+    ui.slider_labeled(volume, vol, Some(volume_glyph(st)), vol_hint.as_deref(), tr("Volume"), Slide::Volume);
     a.cut_top(10.0);
 
     let label = tr("Volume mixer");
@@ -209,6 +224,10 @@ fn main(ui: &mut Ui, mut a: Rect) {
         ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         tiles.cut_bottom(12.0);
         ui.out.body = Some((tiles, session_height(st)));
+    } else if st.displays && st.screens.len() > 1 {
+        ui.text(tr("Brightness"), tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        tiles.cut_bottom(12.0);
+        ui.out.body = Some((tiles, display_height(st)));
     } else {
         shortcuts(ui, tiles);
     }
@@ -230,6 +249,15 @@ fn main(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
+    if !st.input_lang.code.is_empty() {
+        let w = (ui.p.measure(&st.input_lang.code, 13.0, 600) + 20.0).max(40.0);
+        let detail = if st.input_lang.name.is_empty() { st.input_lang.code.clone() } else { st.input_lang.name.clone() };
+        let b = ui.button(foot.cut_left(w).center(w, 30.0), None, &st.input_lang.code, Kind::Normal, Act::Open(What::Menu(Menu::InputLanguage)));
+        b.label = tr("Language").into();
+        b.detail = detail.clone();
+        b.tip = Some(detail);
+        foot.cut_left(8.0);
+    }
     if let Some(b) = &st.battery {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
         foot.cut_left(6.0);
@@ -433,7 +461,36 @@ pub fn body(ui: &mut Ui, q: Quick) {
             sessions(ui, a);
         }
         Quick::Main if st.mixer => sessions(ui, a),
+        Quick::Main if st.displays && st.screens.len() > 1 => displays(ui, a),
         _ => {}
+    }
+}
+
+fn display_height(st: &State) -> f32 {
+    st.screens.len().max(1) as f32 * 56.0
+}
+
+fn displays(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    for (idx, s) in st.screens.iter().enumerate() {
+        let mut r = a.cut_top(56.0).inset(4.0, 2.0);
+        let name = if s.name.is_empty() { tr("Display {}").replace("{}", &(idx + 1).to_string()) } else { s.name.clone() };
+        let i = r.cut_left(32.0).center(30.0, 30.0);
+        ui.p.icon(g::SCREEN, i, 18.0, c.dim);
+        r.cut_left(12.0);
+        let mut top = r.cut_top(24.0);
+        ui.right(&percent(s.level), top.cut_right(54.0), 11.5, 400, c.dim);
+        ui.text(&name, top, 12.5, 600, c.text);
+        let line = r.cut_top(18.0);
+        let v = s.level.clamp(0.0, 1.0);
+        let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
+        ui.p.fill(b, 3.0, c.track);
+        ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
+        ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
+        let spot = ui.spot(line, &name, 0.0, Act::Slide(Slide::Brightness(Some(s.monitor))));
+        spot.role = Role::Slider;
+        spot.glow = None;
+        spot.value = v;
     }
 }
 

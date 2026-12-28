@@ -161,11 +161,142 @@ fn language_name(id: u16) -> String {
     unsafe { windows::Win32::Globalization::LCIDToLocaleName(id as u32, Some(&mut name), 0) };
     text(&name)
 }
+/// The active keyboard layout of a window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputLang {
+    pub hkl: isize,
+    /// Short uppercase code, such as `EN` or `AR`.
+    pub code: String,
+    /// Localized display name for tooltips and screen readers.
+    pub name: String,
+}
+
+/// Primary language subtag from a Windows locale name such as `en-US` or `ar-MA`, uppercased.
+pub fn short_language_code(locale: &str) -> String {
+    smooth_core::input_lang::short_code(locale)
+}
+
+fn layout_window(h: HWND) -> HWND {
+    unsafe {
+        if h.is_invalid() {
+            return h;
+        }
+        // Store apps host keyboard input in a child CoreWindow on another thread.
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(h, &mut cls);
+        if String::from_utf16_lossy(&cls[..n.max(0) as usize]) == "ApplicationFrameWindow" {
+            if let Ok(c) = FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) {
+                return c;
+            }
+        }
+        let tid = GetWindowThreadProcessId(h, None);
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if tid != 0 && GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndFocus.is_invalid() {
+            return info.hwndFocus;
+        }
+        h
+    }
+}
+
+fn keyboard_layouts() -> Vec<isize> {
+    let mut all = [HKL::default(); 32];
+    let n = unsafe { GetKeyboardLayoutList(Some(&mut all)) };
+    all.iter().take(n.max(0) as usize).map(|k| k.0 as isize).collect()
+}
+
+fn locale_display_name(locale: &str) -> String {
+    if locale.is_empty() {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let n = unsafe { windows::Win32::Globalization::GetLocaleInfoEx(&HSTRING::from(locale), windows::Win32::Globalization::LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut buf)) };
+    if n > 0 {
+        text(&buf)
+    } else {
+        locale.to_string()
+    }
+}
+
+/// The keyboard layout handle (`HKL`) of `window`, or the calling thread if unknown.
+pub fn input_hkl(window: isize) -> isize {
+    let w = layout_window(hwnd(window));
+    let tid = if w.is_invalid() { 0 } else { unsafe { GetWindowThreadProcessId(w, None) } };
+    let hkl = unsafe { GetKeyboardLayout(tid) }.0 as isize;
+    if hkl != 0 || tid == 0 {
+        hkl
+    } else {
+        unsafe { GetKeyboardLayout(0) }.0 as isize
+    }
+}
+
+/// The active keyboard layout of `window`.
+pub fn input_language(window: isize) -> InputLang {
+    let hkl = input_hkl(window);
+    if hkl == 0 {
+        return InputLang::default();
+    }
+    let locale = language_name(hkl as usize as u16);
+    let code = short_language_code(&locale);
+    let name = locale_display_name(&locale);
+    InputLang { hkl, code, name }
+}
+
+/// All installed keyboard layouts in Windows order.
+pub fn input_languages() -> Vec<InputLang> {
+    keyboard_layouts()
+        .into_iter()
+        .filter(|&hkl| hkl != 0)
+        .map(|hkl| {
+            let locale = language_name(hkl as usize as u16);
+            let code = short_language_code(&locale);
+            let name = locale_display_name(&locale);
+            InputLang { hkl, code, name }
+        })
+        .collect()
+}
+
+fn post_input_language(target: isize, also: Option<isize>, next: isize) {
+    let post = |h: isize| {
+        if h == 0 {
+            return;
+        }
+        let root = hwnd(h);
+        let focus = layout_window(root);
+        let sent = unsafe { PostMessageW(Some(focus), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(next)) }.is_ok();
+        if !sent && focus != root {
+            let _ = unsafe { PostMessageW(Some(root), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(next)) };
+        }
+    };
+    post(target);
+    if let Some(other) = also.filter(|&o| o != 0 && o != target) {
+        post(other);
+    }
+}
+
+/// Ask `target` (and optionally a second window, such as our own open panel) to switch to a specific
+/// keyboard layout `next`. Returns the previous `HKL` if a switch was requested.
+pub fn set_input_language(target: isize, also: Option<isize>, next: isize) -> Option<isize> {
+    let current = input_hkl(target);
+    if next == 0 || current == next {
+        return None;
+    }
+    post_input_language(target, also, next);
+    Some(current)
+}
+
+/// Ask `target` (and optionally a second window, such as our own open panel) to switch to the next
+/// installed keyboard layout. Returns the previous `HKL` when there is another layout to switch to.
+pub fn next_input_language(target: isize, also: Option<isize>) -> Option<isize> {
+    let all = keyboard_layouts();
+    let current = input_hkl(target);
+    let next = smooth_core::input_lang::next_layout(&all, current)?;
+    post_input_language(target, also, next);
+    Some(current)
+}
+
 /// The languages of the keyboards the user can switch between.
 pub fn typed_languages() -> Vec<String> {
-    let mut all = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 32];
-    let n = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList(Some(&mut all)) };
-    all.iter().take(n.max(0) as usize).map(|k| language_name(k.0 as usize as u16)).collect()
+    keyboard_layouts().into_iter().map(|k| language_name(k as usize as u16)).collect()
 }
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -266,11 +397,10 @@ pub fn reveal(path: &str) {
 pub fn foreground(w: HWND) {
     unsafe {
         // Windows grants the right to do so to whoever sent the last input. While some games run it takes no input from
-        // programs; then only the way Alt+Tab goes is open.
+        // programs, and during an active OLE drag `SetForegroundWindow` may still be refused; then `SwitchToThisWindow`
+        // brings the target forward.
         let nothing = [INPUT { r#type: INPUT_MOUSE, ..Default::default() }];
-        if SendInput(&nothing, size_of::<INPUT>() as i32) == 1 {
-            let _ = SetForegroundWindow(w);
-        } else {
+        if SendInput(&nothing, size_of::<INPUT>() as i32) != 1 || !SetForegroundWindow(w).as_bool() {
             SwitchToThisWindow(w, true);
         }
     }
@@ -321,10 +451,82 @@ pub fn user_name() -> String {
     unsafe {
         let (mut b, mut n) = ([0u16; 256], 256u32);
         if GetUserNameExW(NameDisplay, Some(PWSTR(b.as_mut_ptr())), &mut n) && n > 0 {
-            return text(&b);
+            let s = text(&b);
+            if !s.trim().is_empty() {
+                return s;
+            }
+        }
+    }
+    if let Some(s) = reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI", "LastLoggedOnDisplayName") {
+        let s = s.trim();
+        if !s.is_empty() {
+            return s.to_string();
         }
     }
     std::env::var("USERNAME").unwrap_or_default()
+}
+
+fn current_user_sid() -> Option<String> {
+    use windows::Win32::Security::*;
+    unsafe {
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut needed);
+        let res = if needed > 0 {
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as _), needed, &mut needed).is_ok() {
+                let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                let sid = user.User.Sid;
+                if !sid.is_invalid() {
+                    let auth = &*GetSidIdentifierAuthority(sid);
+                    let id_auth = u64::from_be_bytes([0, 0, auth.Value[0], auth.Value[1], auth.Value[2], auth.Value[3], auth.Value[4], auth.Value[5]]);
+                    let count = *GetSidSubAuthorityCount(sid) as u32;
+                    let mut out = format!("S-1-{id_auth}");
+                    for i in 0..count {
+                        let sub = *GetSidSubAuthority(sid, i);
+                        out.push_str(&format!("-{sub}"));
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = CloseHandle(tok);
+        res
+    }
+}
+
+/// Path to the current Windows / Microsoft account picture, if available.
+pub fn user_picture() -> Option<PathBuf> {
+    if let Some(sid) = current_user_sid() {
+        let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{sid}");
+        for value in ["Image192", "Image208", "Image96", "Image240", "Image64", "Image448", "Image48", "Image1080"] {
+            if let Some(path) = reg_text(HKEY_LOCAL_MACHINE, &key, value) {
+                let p = PathBuf::from(path.trim());
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = PathBuf::from(appdata).join(r"Microsoft\Windows\AccountPictures");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp")) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub mod session {

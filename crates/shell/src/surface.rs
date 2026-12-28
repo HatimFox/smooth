@@ -799,9 +799,14 @@ impl Surface {
         glass.style(style, &cx.st.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        s.sync_gooey(cx, r)?;
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
         Ok(s)
+    }
+    fn sync_gooey(&self, cx: &Cx, r: Rect) -> Result<()> {
+        let spec = if self.what == What::Desktops { views::widgets::desktop_gooey(cx.st, r, cx.scale) } else { None };
+        self.glass.set_gooey(spec)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
@@ -853,11 +858,13 @@ impl Surface {
             self.page.paint(cx, &self.glass, what, r, false)?;
         }
         self.rect = r;
+        self.sync_gooey(cx, r)?;
         self.glass.move_to(self.shape(cx, r), spring)
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
         self.glass.style(style, &cx.st.pal)?;
+        self.sync_gooey(cx, self.rect)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }

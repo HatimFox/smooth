@@ -551,3 +551,7 @@ km/h = km/h
 10 s = 10 s
 20 s = 20 s
 Auto = Auto
+Desktops = Desktop
+Desktop {} = Desktop {}
+New desktop = Nuovo desktop
+Display {} = Schermo {}

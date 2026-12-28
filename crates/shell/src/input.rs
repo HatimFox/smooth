@@ -18,6 +18,17 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+/// What the pointer is hovering over during an external drag-and-drop, ready to open or activate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DragTarget {
+    App(String, isize),
+    Window(isize),
+    Desktops(isize),
+    Desktop(usize),
+    MoreApps(isize),
+    ShowDesktop,
+}
+
 /// What the held mouse button is doing. Screens are given by their input window.
 pub enum Grab {
     None,
@@ -526,6 +537,7 @@ impl App {
                     let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 }
                 (self.st.sound.volume, self.st.sound.muted) = (v, false);
+                self.st.volume_hint = Some(Instant::now() + Duration::from_millis(1200));
                 let _ = self.to.audio.send(audio::Cmd::Volume(v));
                 self.dirty |= topic::SOUND;
             }
@@ -536,10 +548,19 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::Session(exe.clone(), v));
                 self.dirty |= topic::SOUND;
             }
-            Slide::Brightness(m) => {
+            Slide::Brightness(None) => {
+                for x in &mut self.st.screens {
+                    x.level = v;
+                }
+                self.st.brightness_hint = Some(Instant::now() + Duration::from_millis(1200));
+                let _ = self.to.light.send(smooth_platform::power::Cmd::SetAll(v));
+                self.dirty |= topic::SOUND;
+            }
+            Slide::Brightness(Some(m)) => {
                 for x in self.st.screens.iter_mut().filter(|x| x.monitor == *m) {
                     x.level = v;
                 }
+                self.st.brightness_hint = Some(Instant::now() + Duration::from_millis(1200));
                 let _ = self.to.light.send(smooth_platform::power::Cmd::Set(*m, v));
                 self.dirty |= topic::SOUND;
             }
@@ -606,7 +627,44 @@ impl App {
     fn wheel(&mut self, h: isize, delta: i32, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
-        let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if let Some(p) = place {
+            if let Some((spot, _)) = self.screens[n].spot(slot, p) {
+                if matches!(spot.act, Act::Toggle(What::Desktops)) {
+                    let steps = smooth_core::controls::wheel_steps(&mut self.turned, delta, 120);
+                    if steps != 0 {
+                        let right = steps < 0;
+                        let active = self.st.desktops.iter().position(|d| d.active).unwrap_or(0);
+                        if smooth_core::desktops::can_step(active, self.st.desktops.len(), right) {
+                            smooth_platform::desktops::step(right);
+                            self.after(Tick::Windows, 180);
+                        }
+                    }
+                    return;
+                }
+                if let Act::Slide(slide) = spot.act.clone() {
+                    let steps = smooth_core::controls::wheel_steps(&mut self.turned, delta, 60);
+                    if steps != 0 {
+                        let cur = match &slide {
+                            Slide::Volume => self.st.sound.volume,
+                            Slide::App(exe) => self.st.sound.sessions.iter().find(|x| x.exe == *exe).map_or(spot.value, |x| x.volume),
+                            Slide::Brightness(Some(m)) => self.st.screens.iter().find(|x| x.monitor == *m).map_or(spot.value, |x| x.level),
+                            _ => spot.value,
+                        };
+                        let step = match &slide {
+                            Slide::Volume | Slide::App(_) | Slide::Brightness(_) => 0.025,
+                            Slide::Seek => 0.02,
+                            Slide::Tint => 0.05,
+                            Slide::IconSize => 1.0 / (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN),
+                        };
+                        let next = smooth_core::controls::step_value(cur, steps, step);
+                        self.slide_to(&slide, next);
+                        self.slide_end(&slide);
+                    }
+                    return;
+                }
+            }
+        }
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
         if bar {
             // Fine wheels send many small steps.
@@ -633,6 +691,7 @@ impl App {
         if steps > 0 {
             self.st.sound.muted = false;
         }
+        self.st.volume_hint = Some(Instant::now() + Duration::from_millis(1200));
         self.volume_shown();
     }
     pub fn volume_shown(&mut self) {
@@ -1088,6 +1147,7 @@ impl App {
                 self.choose(if back { -1 } else { 1 });
             }
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
+            Key::InputLang => self.note_input_lang(),
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
                 let to = self.st.switch.get(self.st.selected).copied();
@@ -1236,16 +1296,154 @@ impl App {
                 self.last = (sx, sy);
                 self.at_the_edge(n);
                 let (x, y) = self.screens[n].desktop_point(sx, sy);
-                let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
+                let hit = self.screens[n].hit(&self.st, x, y);
+                // Give live hover + dock magnification feedback so the user sees what they are pointing at.
+                self.drag_visual(n, hit, x);
+
+                let over_pill = matches!(hit, Some((Slot::Bar(Island::Pill), _)));
+                let over_home = matches!(hit, Some((Slot::Pop, _)) | Some((Slot::Bar(Island::Pill), _))) && self.panel() == Some(&What::Home);
+                let can_drop = smooth_core::drag::accepts_drop(self.st.cfg.home.stash, over_pill, over_home);
+                crate::drop::CAN_DROP.store(can_drop, Relaxed);
+
+                if smooth_core::drag::opens_stash(self.st.cfg.home.stash, over_pill, crate::take::OURS.load(Relaxed), self.shown.panel.is_some(), self.soft, self.panel() == Some(&What::Home)) {
                     (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
                     if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
                         self.open_soft(What::Home, m, r);
                     }
                 }
+
+                let mon = self.screens[n].m.id;
+                let spot = hit.and_then(|(s, p)| self.screens[n].spot(s, p?).map(|(sp, r)| (s, sp.act.clone(), r)));
+                let next = spot.and_then(|(slot, act, r)| {
+                    let has_windows = match &act {
+                        Act::App(id) => !self.st.windows_on(id, mon).is_empty(),
+                        _ => false,
+                    };
+                    drag_target(slot, act, mon, self.panel(), has_windows).map(|(t, delay)| (t, r, delay))
+                });
+                match next {
+                    Some((target, r, delay)) => {
+                        if let Some((cur, rect)) = &mut self.drag_target {
+                            if *cur == target {
+                                *rect = r;
+                            } else {
+                                self.drag_target = Some((target, r));
+                                self.later(Tick::DragHover, delay);
+                            }
+                        } else {
+                            self.drag_target = Some((target, r));
+                            self.later(Tick::DragHover, delay);
+                        }
+                    }
+                    None => {
+                        self.drag_target = None;
+                        self.cancel(Tick::DragHover);
+                    }
+                }
                 self.cancel(Tick::Unhover);
             }
-            None => self.after(Tick::Unhover, 350),
+            None => {
+                crate::drop::CAN_DROP.store(false, Relaxed);
+                self.drag_target = None;
+                self.cancel(Tick::DragHover);
+                self.drag_visual(n, None, 0.0);
+                self.after(Tick::Unhover, 350);
+            }
+        }
+    }
+    /// Mirror hover highlight and dock magnification while dragging over the bar.
+    fn drag_visual(&mut self, n: usize, hit: Option<(Slot, Option<Place>)>, x: f32) {
+        let win = self.screens[n].input;
+        let next = hit.map(|(s, p)| (win, s, p));
+        let over_apps = matches!(next, Some((_, Slot::Bar(Island::Apps), _)));
+        if next == self.hover {
+            if over_apps {
+                self.screens[n].lens_to(x);
+            }
+            return;
+        }
+        let was = std::mem::replace(&mut self.hover, next);
+        if let Some((w, slot, _)) = was.filter(|w| next.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
+            if let Some(k) = self.index(w) {
+                let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
+                if let Slot::Bar(i) = slot {
+                    self.screens[k].lift(&self.st, i, false, self.motion);
+                }
+                if slot == Slot::Bar(Island::Apps) {
+                    self.screens[k].magnify(None, self.motion);
+                }
+            }
+        }
+        if let Some((_, slot, place)) = next {
+            let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
+            if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
+                self.screens[n].lift(&self.st, i, true, self.motion);
+            }
+            if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
+                self.screens[n].magnify(Some(x), self.motion);
+            }
+        }
+    }
+    /// Spring-loaded activation when the user holds a dragged item over an app, window preview, or desktop.
+    pub fn drag_hover(&mut self) {
+        let Some((target, from)) = self.drag_target.clone() else { return };
+        match target {
+            DragTarget::App(id, monitor) => {
+                let open: Vec<isize> = self.st.windows_on(&id, monitor).iter().map(|w| w.hwnd).collect();
+                match smooth_core::drag::app_outcome(&open) {
+                    smooth_core::drag::AppOutcome::Activate(only) => {
+                        if self.shown.panel.is_some() {
+                            self.close(false);
+                        }
+                        wins::activate(only);
+                    }
+                    smooth_core::drag::AppOutcome::Launch => {
+                        if self.shown.panel.is_some() {
+                            self.close(false);
+                        }
+                        self.launch(id, false);
+                    }
+                    smooth_core::drag::AppOutcome::Previews => {
+                        if self.panel() != Some(&What::Windows(id.clone())) {
+                            self.open_soft(What::Windows(id), monitor, from);
+                        }
+                    }
+                }
+            }
+            DragTarget::Window(hwnd) => {
+                if self.shown.panel.is_some() {
+                    self.close(false);
+                }
+                wins::activate(hwnd);
+            }
+            DragTarget::Desktops(monitor) => {
+                self.st.desktops = smooth_platform::desktops::list();
+                self.dirty |= topic::DESKTOPS;
+                if self.panel() != Some(&What::Desktops) {
+                    self.open_soft(What::Desktops, monitor, from);
+                }
+            }
+            DragTarget::Desktop(idx) => {
+                let cur = self.st.desktops.iter().position(|d| d.active).unwrap_or(0);
+                if self.shown.panel.is_some() {
+                    self.close(false);
+                }
+                if cur != idx {
+                    smooth_platform::desktops::switch(cur, idx);
+                    self.after(Tick::Windows, 180);
+                }
+            }
+            DragTarget::MoreApps(monitor) => {
+                if self.panel() != Some(&What::Widget(Island::Apps)) {
+                    self.open_soft(What::Widget(Island::Apps), monitor, from);
+                }
+            }
+            DragTarget::ShowDesktop => {
+                if self.shown.panel.is_some() {
+                    self.close(false);
+                }
+                taskbar::toggle_desktop();
+            }
         }
     }
     pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
@@ -1311,6 +1509,23 @@ fn answer(open: Option<(&What, isize)>, key: &What, here: isize, any: bool) -> A
     }
 }
 
+fn drag_target(slot: Slot, act: Act, monitor: isize, panel: Option<&What>, has_windows: bool) -> Option<(DragTarget, u64)> {
+    use smooth_core::drag::{dwell_ms, HoverKind};
+    let (target, kind) = match (slot, act) {
+        (Slot::Bar(Island::Apps) | Slot::Pop, Act::App(id)) => {
+            let switching_previews = matches!(panel, Some(What::Windows(cur)) if cur != &id);
+            (DragTarget::App(id, monitor), HoverKind::App { has_windows, switching_previews })
+        }
+        (Slot::Pop, Act::Window(hwnd) | Act::CloseWindow(hwnd)) => (DragTarget::Window(hwnd), HoverKind::Window),
+        (Slot::Bar(Island::Apps), Act::Toggle(What::Desktops)) => (DragTarget::Desktops(monitor), HoverKind::Desktops),
+        (Slot::Pop, Act::DesktopSwitch(idx)) => (DragTarget::Desktop(idx), HoverKind::Desktop),
+        (Slot::Bar(Island::Apps), Act::Toggle(What::Widget(Island::Apps))) => (DragTarget::MoreApps(monitor), HoverKind::MoreApps),
+        (Slot::Bar(Island::ShowDesktop), Act::ShowDesktop) => (DragTarget::ShowDesktop, HoverKind::ShowDesktop),
+        _ => return None,
+    };
+    Some((target, dwell_ms(kind)))
+}
+
 fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     match *origin {
         Some(start) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) <= 4 => false,
@@ -1356,5 +1571,23 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn drag_hover_maps_apps_windows_and_desktops() {
+        let chrome = "chrome".to_string();
+        assert_eq!(drag_target(Slot::Bar(Island::Apps), Act::App(chrome.clone()), 1, None, true), Some((DragTarget::App(chrome.clone(), 1), 300)));
+        // Switching between app previews during a drag responds faster.
+        assert_eq!(drag_target(Slot::Bar(Island::Apps), Act::App(chrome.clone()), 1, Some(&What::Windows("code".into())), true), Some((DragTarget::App(chrome.clone(), 1), 120)));
+        // Unopened pinned apps wait longer so passing across the bar does not launch them accidentally.
+        assert_eq!(drag_target(Slot::Bar(Island::Apps), Act::App(chrome.clone()), 1, None, false), Some((DragTarget::App(chrome, 1), 650)));
+        // Hovering anywhere on a window preview card (even near its close icon) activates the window.
+        assert_eq!(drag_target(Slot::Pop, Act::Window(42), 1, None, true), Some((DragTarget::Window(42), 250)));
+        assert_eq!(drag_target(Slot::Pop, Act::CloseWindow(42), 1, None, true), Some((DragTarget::Window(42), 250)));
+        assert_eq!(drag_target(Slot::Bar(Island::Apps), Act::Toggle(What::Desktops), 2, None, false), Some((DragTarget::Desktops(2), 250)));
+        assert_eq!(drag_target(Slot::Pop, Act::DesktopSwitch(1), 2, None, false), Some((DragTarget::Desktop(1), 300)));
+        assert_eq!(drag_target(Slot::Bar(Island::ShowDesktop), Act::ShowDesktop, 1, None, false), Some((DragTarget::ShowDesktop, 450)));
+        // Non-target buttons do not trigger spring-loading.
+        assert_eq!(drag_target(Slot::Bar(Island::Status), Act::Toggle(What::Quick(Quick::Main)), 1, None, false), None);
     }
 }
