@@ -42,6 +42,8 @@ pub enum Key {
 /// Handle standalone Win while leaving Win combinations to Windows.
 pub static WIN_ONLY: AtomicBool = AtomicBool::new(false);
 pub static WIN: AtomicBool = AtomicBool::new(false);
+/// True when the foreground window may silently drop `SendInput` (e.g. an elevated game).
+pub static DEAF: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
@@ -259,7 +261,7 @@ impl Machine {
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(self.shift)) };
         }
         // Ctrl+Esc is the standard Windows fallback for Start; Ctrl+Shift+Esc stays Task Manager.
-        if on.win && v == VK_ESCAPE && !self.win && !self.alt && !self.shift && (self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize]) {
+        if (on.win || on.win_only) && v == VK_ESCAPE && !self.win && !self.alt && !self.shift && (self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize]) {
             return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Win) };
         }
         if on.switching && self.alt {
@@ -326,6 +328,13 @@ fn mask_key() -> bool {
     const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
     unsafe { SendInput(&[press(NOTHING, false), press(NOTHING, true)], size_of::<INPUT>() as i32) == 2 }
 }
+/// Sends the mask key immediately before releasing `v` in a single atomic batch so Windows cannot
+/// process the release ahead of the mask key and open its native Start menu or taskbar.
+fn mask_and_release(v: VIRTUAL_KEY) -> bool {
+    const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let release = if matches!(v, VK_LWIN | VK_RWIN | VK_RMENU) { press_ext(v, true) } else { press(v, true) };
+    unsafe { SendInput(&[press(NOTHING, false), press(NOTHING, true), release], size_of::<INPUT>() as i32) == 3 }
+}
 
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: OURS, ..Default::default() } } }
@@ -371,6 +380,12 @@ pub fn task_view() {
         SendInput(&[press_ext(VK_LWIN, false), press(VK_TAB, false), press(VK_TAB, true), press_ext(VK_LWIN, true)], size_of::<INPUT>() as i32);
     }
 }
+/// Press Win+Shift+R to open Windows 11's Snipping Tool video recording overlay.
+pub fn record_screen() {
+    unsafe {
+        SendInput(&[press_ext(VK_LWIN, false), press(VK_LSHIFT, false), press(VK_R, false), press(VK_R, true), press(VK_LSHIFT, true), press_ext(VK_LWIN, true)], size_of::<INPUT>() as i32);
+    }
+}
 /// Is something held down that would turn Ctrl+V into something else, or Enter, which would repeat?
 pub fn busy() -> bool {
     [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_V].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
@@ -392,7 +407,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     notes: NOTES.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                     // Tried out before it matters: once Windows has seen Win it is too late.
-                    deaf: down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) && !mask_key(),
+                    deaf: DEAF.load(Relaxed) || down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) && !mask_key(),
                 };
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
@@ -436,7 +451,11 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     v
                 });
-                if v.mask {
+                if v.mask && !v.swallow && !down {
+                    if mask_and_release(VIRTUAL_KEY(k.vkCode as u16)) {
+                        return LRESULT(1);
+                    }
+                } else if v.mask {
                     mask_key();
                 }
                 if v.swallow {
@@ -783,6 +802,9 @@ mod tests {
         assert!(v.iter().all(|v| *v == Verdict::default()));
         let v = run(&mut Machine::default(), &On { win: false, ..ALL }, &[(CTRL, true), (ESC, true), (ESC, false), (CTRL, false)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
+        // In game mode with Win handled by Smooth, Ctrl+Esc also opens Smooth's Start instead of Windows'.
+        let v = run(&mut Machine::default(), &On { win: false, win_only: true, ..ALL }, &[(CTRL, true), (ESC, true), (ESC, false), (CTRL, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Win) });
     }
     #[test]
     fn everything_off_changes_nothing() {

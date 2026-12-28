@@ -122,6 +122,40 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 i(if active { g::CHECK } else { NONE }, &label, Act::SetInputLanguage(l.hkl))
             })
             .collect(),
+        Menu::WifiAdapter => st
+            .net
+            .adapters
+            .iter()
+            .map(|a| {
+                let label = if a.radio_on { a.name.clone() } else { format!("{} ({})", a.name, tr("Off")) };
+                let active = st.net.adapter == Some(a.id);
+                i(if active { g::CHECK } else { NONE }, &label, Act::WifiAdapter(a.id))
+            })
+            .collect(),
+        Menu::QuickTile(slot) => {
+            let cur = st.cfg.bar.quick_tile(*slot);
+            let slot = *slot;
+            smooth_core::config::QuickTile::ALL
+                .iter()
+                .copied()
+                .map(|t| {
+                    let act = Act::Set(std::rc::Rc::new(move |c: &mut smooth_core::config::Config| c.bar.set_quick_tile(slot, t)));
+                    i(if cur == t { g::CHECK } else { super::quick::tile_glyph(t) }, super::quick::tile_name(t), act)
+                })
+                .collect()
+        }
+        Menu::QuickShortcut(slot) => {
+            let cur = st.cfg.bar.quick_shortcut(*slot);
+            let slot = *slot;
+            smooth_core::config::QuickShortcut::ALL
+                .iter()
+                .copied()
+                .map(|t| {
+                    let act = Act::Set(std::rc::Rc::new(move |c: &mut smooth_core::config::Config| c.bar.set_quick_shortcut(slot, t)));
+                    i(if cur == t { g::CHECK } else { super::quick::shortcut_glyph(t) }, super::quick::shortcut_name(t), act)
+                })
+                .collect()
+        }
         Menu::Power => vec![
             i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
             i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep)),

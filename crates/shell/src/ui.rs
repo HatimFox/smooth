@@ -47,6 +47,7 @@ pub mod g {
     pub const COPY: char = '\u{E8C8}';
     pub const PASTE: char = '\u{E77F}';
     pub const CAMERA: char = '\u{E722}';
+    pub const RECORD: char = '\u{E714}';
     pub const MIC: char = '\u{E720}';
     pub const SUN: char = '\u{E706}';
     pub const NIGHT: char = '\u{F08C}';
@@ -80,6 +81,9 @@ pub mod g {
     pub const STASH: char = '\u{F0E3}';
     pub const BOLT: char = '\u{E945}';
     pub const SCREEN: char = '\u{E7F4}';
+    pub const PROJECT: char = '\u{EBC6}';
+    pub const HOTSPOT: char = '\u{E704}';
+    pub const SHARE: char = '\u{E72D}';
     pub const PLACE: char = '\u{E707}';
     pub const CAST: char = '\u{EC15}';
     pub const PICKER: char = '\u{EF3C}';

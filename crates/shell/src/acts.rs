@@ -53,6 +53,12 @@ impl App {
                     self.refresh_input_lang();
                     // Align beside the left edge of Quick settings.
                     self.open_menu(What::Menu(m), at.monitor, at.from.x - 16.0, at.from.bottom() + 19.0);
+                } else if m == Menu::WifiAdapter {
+                    if self.shown.menu.as_ref().is_some_and(|p| p.what == What::Menu(Menu::WifiAdapter)) {
+                        self.close_menu();
+                        return;
+                    }
+                    self.open_menu(What::Menu(m), at.monitor, at.from.x, at.from.bottom() + 4.0);
                 } else {
                     self.open_menu(What::Menu(m), at.monitor, at.x, at.y);
                 }
@@ -308,17 +314,66 @@ impl App {
 
             Act::Wifi(on) => {
                 self.st.net.wifi = Some(on);
+                if let Some(id) = self.st.net.adapter {
+                    if let Some(a) = self.st.net.adapters.iter_mut().find(|a| a.id == id) {
+                        a.radio_on = on;
+                    }
+                }
                 let _ = self.to.net.send(net::Cmd::WifiPower(on));
                 if on {
                     self.after(Tick::Rescan, 0);
                 }
                 self.dirty |= topic::NET;
             }
+            Act::WifiAdapter(id) => {
+                self.forget_password();
+                self.st.net.adapter = Some(id);
+                if let Some(a) = self.st.net.adapters.iter().find(|a| a.id == id) {
+                    self.st.net.wifi = Some(a.radio_on);
+                }
+                self.st.net.networks.clear();
+                self.st.net.failed = None;
+                self.st.net.blocked = false;
+                let _ = self.to.net.send(net::Cmd::SelectAdapter(id));
+                self.dirty |= topic::NET | topic::VIEW;
+            }
             Act::RefreshWifi => self.after(Tick::Rescan, 0),
             Act::Bluetooth(on) => {
                 self.st.net.bluetooth = Some(on);
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
                 self.dirty |= topic::NET;
+            }
+            Act::Hotspot(on) => {
+                self.st.net.hotspot = Some(on);
+                if !on {
+                    self.st.net.hotspot_clients = 0;
+                }
+                let _ = self.to.net.send(net::Cmd::Hotspot(on));
+                self.dirty |= topic::NET;
+            }
+            Act::NearbySharing => {
+                let next = self.st.nearby_sharing.next();
+                match util::set_nearby_sharing(next) {
+                    Some(mode) => {
+                        self.st.nearby_sharing = mode;
+                        self.dirty |= topic::VIEW;
+                    }
+                    None => {
+                        self.close(false);
+                        util::thread("open", || {
+                            util::open("ms-settings:crossdevice");
+                        });
+                    }
+                }
+            }
+            Act::Project(mode) => {
+                self.st.projection = Some(mode);
+                self.dirty |= topic::VIEW;
+                let post = self.link.post(|(p, n)| crate::jobs::Msg::Projection(p, n));
+                util::thread("project", move || {
+                    let _ = util::set_projection(mode);
+                    post((util::projection(), util::monitors().len().max(1)));
+                });
             }
             Act::Connect(ssid, ask) => {
                 if ask {
@@ -457,6 +512,31 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::CopyText => {
+                self.close(false);
+                crate::pick::text_region(&self.link, self.st.input_lang.code.clone(), self.st.pal.accent);
+            }
+            Act::RecordVideo => {
+                self.expect();
+                self.close(false);
+                util::thread("record", || {
+                    // Our own panel should not be in the recording overlay.
+                    std::thread::sleep(Duration::from_millis(350));
+                    smooth_platform::keys::record_screen();
+                });
+            }
+            Act::NightLight => match util::toggle_night_light() {
+                Some(on) => {
+                    self.st.night_light = Some(on);
+                    self.dirty |= topic::VIEW;
+                }
+                None => {
+                    self.close(false);
+                    util::thread("open", || {
+                        util::open("ms-settings:nightlight");
+                    });
+                }
+            },
             Act::NextInputLanguage => self.next_input_language(),
             Act::SetInputLanguage(hkl) => self.set_input_language(hkl),
             Act::Quit => self.quit(),

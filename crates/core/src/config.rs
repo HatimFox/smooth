@@ -129,6 +129,91 @@ impl Island {
     }
 }
 
+/// One of the four main tiles at the top of quick settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuickTile {
+    Network,
+    Bluetooth,
+    Sound,
+    Power,
+    MobileHotspot,
+    NearbySharing,
+    WiredDisplay,
+    Project,
+    NightLight,
+    Quiet,
+}
+
+impl QuickTile {
+    pub const DEFAULT: [QuickTile; 4] = [QuickTile::Network, QuickTile::Bluetooth, QuickTile::Sound, QuickTile::Power];
+    pub const ALL: &'static [QuickTile] = &[
+        QuickTile::Network,
+        QuickTile::Bluetooth,
+        QuickTile::Sound,
+        QuickTile::Power,
+        QuickTile::MobileHotspot,
+        QuickTile::NearbySharing,
+        QuickTile::WiredDisplay,
+        QuickTile::Project,
+        QuickTile::NightLight,
+        QuickTile::Quiet,
+    ];
+}
+
+/// One of the eight shortcut tiles below the sliders in quick settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuickShortcut {
+    Quiet,
+    Focus,
+    Theme,
+    Screenshot,
+    ColorPicker,
+    NightLight,
+    Cast,
+    Accessibility,
+    CopyText,
+    Record,
+    Clipboard,
+    Desktops,
+    TaskManager,
+    Calculator,
+    Lock,
+    Project,
+}
+
+impl QuickShortcut {
+    pub const DEFAULT: [QuickShortcut; 8] = [
+        QuickShortcut::Quiet,
+        QuickShortcut::Focus,
+        QuickShortcut::Theme,
+        QuickShortcut::Screenshot,
+        QuickShortcut::ColorPicker,
+        QuickShortcut::NightLight,
+        QuickShortcut::Cast,
+        QuickShortcut::Accessibility,
+    ];
+    pub const ALL: &'static [QuickShortcut] = &[
+        QuickShortcut::Quiet,
+        QuickShortcut::Focus,
+        QuickShortcut::Theme,
+        QuickShortcut::Screenshot,
+        QuickShortcut::CopyText,
+        QuickShortcut::Record,
+        QuickShortcut::ColorPicker,
+        QuickShortcut::NightLight,
+        QuickShortcut::Cast,
+        QuickShortcut::Accessibility,
+        QuickShortcut::Clipboard,
+        QuickShortcut::Desktops,
+        QuickShortcut::Project,
+        QuickShortcut::TaskManager,
+        QuickShortcut::Calculator,
+        QuickShortcut::Lock,
+    ];
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -206,6 +291,10 @@ pub struct Bar {
     pub start_pins: Option<Vec<String>>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
+    /// The four main tiles at the top of quick settings, left-to-right, top-to-bottom.
+    pub quick_tiles: Vec<QuickTile>,
+    /// The eight shortcut tiles below the sliders in quick settings, left-to-right, top-to-bottom.
+    pub quick_shortcuts: Vec<QuickShortcut>,
 }
 
 impl Bar {
@@ -217,6 +306,78 @@ impl Bar {
             if !self.order.contains(&Island::Tray) {
                 let at = self.order.iter().position(|i| *i == Island::Status).unwrap_or(0);
                 self.order.insert(at, Island::Tray);
+            }
+        }
+    }
+
+    pub fn quick_tile(&self, slot: usize) -> QuickTile {
+        self.quick_tiles.get(slot).copied().unwrap_or_else(|| QuickTile::DEFAULT[slot.min(QuickTile::DEFAULT.len() - 1)])
+    }
+
+    /// Assigns `tile` to `slot` (`0..4`). If `tile` is already placed in another slot, swaps the two slots.
+    pub fn set_quick_tile(&mut self, slot: usize, tile: QuickTile) {
+        self.repair_quick_tiles();
+        if slot >= QuickTile::DEFAULT.len() {
+            return;
+        }
+        if let Some(other) = self.quick_tiles.iter().position(|t| *t == tile) {
+            self.quick_tiles.swap(slot, other);
+        } else {
+            self.quick_tiles[slot] = tile;
+        }
+    }
+
+    pub fn reset_quick_tiles(&mut self) {
+        self.quick_tiles = QuickTile::DEFAULT.to_vec();
+    }
+
+    /// Ensures exactly four unique tiles exist, padding missing slots from defaults.
+    pub fn repair_quick_tiles(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.quick_tiles.retain(|t| seen.insert(*t));
+        self.quick_tiles.truncate(QuickTile::DEFAULT.len());
+        for fallback in QuickTile::DEFAULT {
+            if self.quick_tiles.len() >= QuickTile::DEFAULT.len() {
+                break;
+            }
+            if seen.insert(fallback) {
+                self.quick_tiles.push(fallback);
+            }
+        }
+    }
+
+    pub fn quick_shortcut(&self, slot: usize) -> QuickShortcut {
+        self.quick_shortcuts.get(slot).copied().unwrap_or_else(|| QuickShortcut::DEFAULT[slot.min(QuickShortcut::DEFAULT.len() - 1)])
+    }
+
+    /// Assigns `tile` to shortcut `slot` (`0..8`), swapping slots if `tile` is already placed elsewhere.
+    pub fn set_quick_shortcut(&mut self, slot: usize, tile: QuickShortcut) {
+        self.repair_quick_shortcuts();
+        if slot >= QuickShortcut::DEFAULT.len() {
+            return;
+        }
+        if let Some(other) = self.quick_shortcuts.iter().position(|t| *t == tile) {
+            self.quick_shortcuts.swap(slot, other);
+        } else {
+            self.quick_shortcuts[slot] = tile;
+        }
+    }
+
+    pub fn reset_quick_shortcuts(&mut self) {
+        self.quick_shortcuts = QuickShortcut::DEFAULT.to_vec();
+    }
+
+    /// Ensures exactly eight unique shortcut tiles exist, padding missing slots from defaults.
+    pub fn repair_quick_shortcuts(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.quick_shortcuts.retain(|t| seen.insert(*t));
+        self.quick_shortcuts.truncate(QuickShortcut::DEFAULT.len());
+        for fallback in QuickShortcut::DEFAULT {
+            if self.quick_shortcuts.len() >= QuickShortcut::DEFAULT.len() {
+                break;
+            }
+            if seen.insert(fallback) {
+                self.quick_shortcuts.push(fallback);
             }
         }
     }
@@ -356,6 +517,8 @@ impl Default for Bar {
             icons: BTreeMap::new(),
             start_pins: None,
             tray_pins: vec![],
+            quick_tiles: QuickTile::DEFAULT.to_vec(),
+            quick_shortcuts: QuickShortcut::DEFAULT.to_vec(),
         }
     }
 }
@@ -455,6 +618,8 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
+        self.bar.repair_quick_tiles();
+        self.bar.repair_quick_shortcuts();
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
@@ -557,5 +722,72 @@ mod tests {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+
+    #[test]
+    fn quick_tiles_replace_swap_repair_and_round_trip() {
+        let mut c = Config::default();
+        assert_eq!(c.bar.quick_tiles, QuickTile::DEFAULT);
+
+        // Replace Power (slot 3) with Project.
+        c.bar.set_quick_tile(3, QuickTile::Project);
+        assert_eq!(c.bar.quick_tiles, [QuickTile::Network, QuickTile::Bluetooth, QuickTile::Sound, QuickTile::Project]);
+
+        // Picking an already-placed tile swaps the two slots without creating duplicates.
+        c.bar.set_quick_tile(1, QuickTile::Project);
+        assert_eq!(c.bar.quick_tiles, [QuickTile::Network, QuickTile::Project, QuickTile::Sound, QuickTile::Bluetooth]);
+
+        // TOML round-trip keeps the custom layout.
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.bar.quick_tiles, c.bar.quick_tiles);
+
+        // Duplicate, short, or extra lists are repaired to four unique tiles.
+        let dup = Config::parse("[bar]\nquick_tiles = [\"project\", \"project\"]\n");
+        assert_eq!(dup.bar.quick_tiles, [QuickTile::Project, QuickTile::Network, QuickTile::Bluetooth, QuickTile::Sound]);
+
+        let extra = Config::parse("[bar]\nquick_tiles = [\"mobile-hotspot\", \"nearby-sharing\", \"wired-display\", \"project\", \"power\"]\n");
+        assert_eq!(extra.bar.quick_tiles, [QuickTile::MobileHotspot, QuickTile::NearbySharing, QuickTile::WiredDisplay, QuickTile::Project]);
+
+        // An unknown tile name falls back cleanly without wiping other bar settings.
+        let bad = Config::parse("[bar]\nmagnify = false\nquick_tiles = [\"network\", \"bogus\"]\n");
+        assert!(!bad.bar.magnify);
+        assert_eq!(bad.bar.quick_tiles, QuickTile::DEFAULT);
+
+        // Reset restores the default four tiles.
+        c.bar.reset_quick_tiles();
+        assert_eq!(c.bar.quick_tiles, QuickTile::DEFAULT);
+    }
+
+    #[test]
+    fn quick_shortcuts_replace_swap_repair_and_round_trip() {
+        let mut c = Config::default();
+        assert_eq!(c.bar.quick_shortcuts, QuickShortcut::DEFAULT);
+
+        // Replace Cast (slot 6) and Accessibility (slot 7) with CopyText and Record.
+        c.bar.set_quick_shortcut(6, QuickShortcut::CopyText);
+        c.bar.set_quick_shortcut(7, QuickShortcut::Record);
+        assert_eq!(c.bar.quick_shortcut(6), QuickShortcut::CopyText);
+        assert_eq!(c.bar.quick_shortcut(7), QuickShortcut::Record);
+
+        // Picking an already-placed shortcut swaps the two slots without duplicates.
+        c.bar.set_quick_shortcut(3, QuickShortcut::CopyText);
+        assert_eq!(c.bar.quick_shortcut(3), QuickShortcut::CopyText);
+        assert_eq!(c.bar.quick_shortcut(6), QuickShortcut::Screenshot);
+
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.bar.quick_shortcuts, c.bar.quick_shortcuts);
+
+        // Duplicates, short lists, and excess items are repaired to eight unique shortcuts.
+        let dup = Config::parse("[bar]\nquick_shortcuts = [\"copy-text\", \"copy-text\", \"record\"]\n");
+        assert_eq!(dup.bar.quick_shortcuts.len(), 8);
+        assert_eq!(&dup.bar.quick_shortcuts[..2], &[QuickShortcut::CopyText, QuickShortcut::Record]);
+        assert_eq!(dup.bar.quick_shortcuts.iter().collect::<std::collections::HashSet<_>>().len(), 8);
+
+        let bad = Config::parse("[bar]\nmagnify = false\nquick_shortcuts = [\"copy-text\", \"unknown\"]\n");
+        assert!(!bad.bar.magnify);
+        assert_eq!(bad.bar.quick_shortcuts, QuickShortcut::DEFAULT);
+
+        c.bar.reset_quick_shortcuts();
+        assert_eq!(c.bar.quick_shortcuts, QuickShortcut::DEFAULT);
     }
 }

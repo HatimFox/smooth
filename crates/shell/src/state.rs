@@ -56,6 +56,7 @@ pub enum Quick {
     Bluetooth,
     Sound,
     Power,
+    Project,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +72,12 @@ pub enum Menu {
     Language,
     /// Installed keyboard input languages to choose from.
     InputLanguage,
+    /// Wi-Fi adapters to choose from.
+    WifiAdapter,
+    /// Choose which quick tile sits in one of the four top slots of Quick settings.
+    QuickTile(usize),
+    /// Choose which shortcut sits in one of the eight bottom slots of Quick settings.
+    QuickShortcut(usize),
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
@@ -213,8 +220,12 @@ pub enum Act {
     Result(usize),
     Session(Session),
     Wifi(bool),
+    WifiAdapter(u128),
     RefreshWifi,
     Bluetooth(bool),
+    Hotspot(bool),
+    NearbySharing,
+    Project(smooth_core::controls::Projection),
     Connect(String, bool),
     Disconnect,
     Output(String),
@@ -239,6 +250,9 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    CopyText,
+    RecordVideo,
+    NightLight,
     NextInputLanguage,
     SetInputLanguage(isize),
     Quit,
@@ -398,6 +412,10 @@ pub struct State {
     pub desktops: Vec<os::desktops::Desktop>,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
+    pub night_light: Option<bool>,
+    pub nearby_sharing: smooth_core::controls::NearbySharing,
+    pub projection: Option<smooth_core::controls::Projection>,
+    pub monitor_count: usize,
     pub in_use: os::privacy::InUse,
     pub input_lang: os::util::InputLang,
     pub input_langs: Vec<os::util::InputLang>,
@@ -496,6 +514,10 @@ impl State {
             desktops: vec![],
             mode: None,
             plans: vec![],
+            night_light: None,
+            nearby_sharing: Default::default(),
+            projection: None,
+            monitor_count: 1,
             in_use: Default::default(),
             input_lang: Default::default(),
             input_langs: vec![],

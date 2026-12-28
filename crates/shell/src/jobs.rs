@@ -30,6 +30,7 @@ pub enum Msg {
     Net(os::net::Net),
     Screens(Vec<os::power::Screen>),
     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
+    Projection(Option<smooth_core::controls::Projection>, usize),
     InUse(os::privacy::InUse),
     Desktops(Vec<os::desktops::Desktop>),
     Notes(os::notify::Event),
@@ -70,6 +71,8 @@ pub enum Msg {
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// Recognized text from a screen region; `None` if cancelled, empty if no text was found.
+    OcrText(Option<String>),
 }
 
 /// A way back to the interface's thread, which it wakes up.

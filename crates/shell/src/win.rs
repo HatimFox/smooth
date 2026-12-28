@@ -432,6 +432,10 @@ pub fn focus(h: isize) {
 pub fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
 }
+/// Whether any physical mouse button is currently pressed anywhere on the desktop.
+pub fn any_mouse_down() -> bool {
+    unsafe { [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) }
+}
 unsafe fn ime_string(c: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
     unsafe {
         let bytes = ImmGetCompositionStringW(c, kind, None, 0);

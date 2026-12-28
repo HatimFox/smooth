@@ -64,9 +64,11 @@ pub fn draw(ui: &mut Ui) {
         + if listed(st).is_empty() { 0.0 } else { 34.0 + listed(st).len().div_ceil(COLS) as f32 * TILE };
     ui.out.body = Some((a, list));
 
-    let me = foot.cut_left(260.0);
-    let pic = rect(me.x, me.cy() - 16.0, 32.0, 32.0);
     let name = smooth_core::controls::display_name(&st.cfg.general.name, &st.user);
+    let max_me = (foot.w - 132.0).max(48.0);
+    let me_w = (32.0 + 10.0 + ui.p.measure(name, 13.0, 600).ceil() + 6.0).min(max_me);
+    let me = foot.cut_left(me_w);
+    let pic = rect(me.x, me.cy() - 16.0, 32.0, 32.0);
     if let Some(avatar) = &st.avatar {
         ui.p.image(avatar, pic, 16.0, 1.0);
         ui.p.stroke(pic, 16.0, 1.0, c.line);
@@ -75,8 +77,8 @@ pub fn draw(ui: &mut Ui) {
         let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
         ui.center(&initial, pic, 13.5, 600, c.on_accent);
     }
-    ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 42.0, me.h), 13.0, 600, c.text);
-    ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
+    ui.text(name, rect(pic.right() + 10.0, me.y, (me.w - 42.0).max(0.0), me.h), 13.0, 600, c.text);
+    ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 19.0, Act::Url("ms-settings:yourinfo".into()));
     for (gl, l, act) in [
         // Behind a menu, so that no single click turns the computer off.
         (g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))),

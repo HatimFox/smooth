@@ -201,12 +201,33 @@ pub fn sky_glyph(s: Sky, day: bool) -> &'static str {
         Sky::Clear if day => "☀️",
         Sky::Clear => "🌙",
         Sky::Partly if day => "⛅",
-        Sky::Partly | Sky::Cloudy => "☁️",
-        Sky::Fog => "🌫️",
+        Sky::Partly | Sky::Cloudy | Sky::Fog => "☁️",
         Sky::Rain => "🌧️",
         Sky::Snow => "🌨️",
         Sky::Storm => "⛈️",
     }
+}
+
+/// Draws a weather icon. Windows' `🌫️` emoji renders as a solid white square at small sizes,
+/// so fog is drawn as a cloud with soft mist bars underneath.
+pub fn draw_sky(ui: &mut Ui, s: Sky, day: bool, r: Rect, size: f32, align: Align) {
+    if s != Sky::Fog {
+        ui.p.text(sky_glyph(s, day), r, Ui::style(size, 400, ui.c.text, align));
+        return;
+    }
+    let w = (size * 1.15).min(r.w);
+    let x = match align {
+        Align::Left => r.x,
+        Align::Center => r.cx() - w * 0.5,
+        Align::Right => r.right() - w,
+    };
+    let cy = r.cy();
+    ui.p.text("☁️", rect(x, cy - size * 0.70, w, size * 0.96), Ui::style(size * 0.82, 400, ui.c.text, Align::Center));
+    let bar_h = (size * 0.105).max(1.5);
+    let rad = bar_h * 0.5;
+    let mist = if ui.c.dark { smooth_core::color::rgb(0xcbd5e1).alpha(0.78) } else { smooth_core::color::rgb(0x8896ab).alpha(0.76) };
+    ui.p.fill(rect(x + w * 0.08, cy + size * 0.16, w * 0.82, bar_h), rad, mist);
+    ui.p.fill(rect(x + w * 0.20, cy + size * 0.34, w * 0.64, bar_h), rad, mist.alpha(if ui.c.dark { 0.56 } else { 0.54 }));
 }
 pub fn degrees(st: &State, t: f32) -> String {
     let t = if st.cfg.weather.units == smooth_core::config::Units::Fahrenheit { t * 1.8 + 32.0 } else { t };
@@ -291,7 +312,8 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             };
             if let Some(w) = &st.weather {
                 chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
-                    f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+                    let icon_w = f.sh.measure(sky_glyph(w.sky, w.day), 14.0, 400, None).0.ceil() + 1.0;
+                    f.add(icon_w, |ui, r| draw_sky(ui, w.sky, w.day, r, 14.0, Align::Center));
                     f.gap(5.0);
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
@@ -829,5 +851,12 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+
+    #[test]
+    fn fog_avoids_windows_white_square_emoji() {
+        use smooth_core::feeds::Sky;
+        assert_ne!(super::sky_glyph(Sky::Fog, true), "🌫️");
+        assert_ne!(super::sky_glyph(Sky::Fog, false), "🌫️");
     }
 }

@@ -163,6 +163,27 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "carried" => What::Carried(61),
         "quick" => What::Quick(Quick::Main),
+        "quick-custom" => {
+            use smooth_core::config::QuickTile::*;
+            st.cfg.bar.quick_tiles = vec![MobileHotspot, NearbySharing, WiredDisplay, Project];
+            st.net.hotspot = Some(true);
+            st.net.hotspot_clients = 1;
+            st.nearby_sharing = smooth_core::controls::NearbySharing::MyDevices;
+            st.monitor_count = 2;
+            st.projection = Some(smooth_core::controls::Projection::Extend);
+            What::Quick(Quick::Main)
+        }
+        "quick-alt" => {
+            use smooth_core::config::QuickTile::*;
+            st.cfg.bar.quick_tiles = vec![Network, Sound, NightLight, Quiet];
+            st.night_light = Some(true);
+            What::Quick(Quick::Main)
+        }
+        "quick-shortcuts" => {
+            use smooth_core::config::QuickShortcut::*;
+            st.cfg.bar.quick_shortcuts = vec![CopyText, Record, Clipboard, Desktops, Project, TaskManager, Calculator, Lock];
+            What::Quick(Quick::Main)
+        }
         "tray-quick" | "tray-pins" | "tray-bar" => {
             for (id, label) in [
                 ("Microsoft.Windows.Explorer", "Explorer"),
@@ -195,8 +216,15 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 _ => What::Quick(Quick::Tray),
             }
         }
-        "wifi" | "wifi-refreshing" => {
+        "wifi" | "wifi-refreshing" | "wifi-adapters" => {
             st.net.scanning = name == "wifi-refreshing";
+            if name == "wifi-adapters" {
+                st.net.adapters = vec![
+                    os::net::Adapter { id: 1, name: "WiFi High Gain USB Adapter AC600".into(), radio_on: false, connected: false },
+                    os::net::Adapter { id: 2, name: "AIC8800D80 USB WiFi".into(), radio_on: true, connected: true },
+                ];
+                st.net.adapter = Some(2);
+            }
             What::Quick(Quick::Wifi)
         }
         "bluetooth" => What::Quick(Quick::Bluetooth),
@@ -209,10 +237,28 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "sound" => What::Quick(Quick::Sound),
         "power" => What::Quick(Quick::Power),
-        "weather" => What::Weather,
+        "project" => What::Quick(Quick::Project),
+        "weather" | "weather-fog" => {
+            if name == "weather-fog" {
+                if let Some(w) = &mut st.weather {
+                    w.sky = Sky::Fog;
+                    if let Some(h) = w.hours.get_mut(2) {
+                        h.2 = Sky::Fog;
+                    }
+                    for d in [0, 4] {
+                        if let Some(day) = w.days.get_mut(d) {
+                            day.3 = Sky::Fog;
+                        }
+                    }
+                }
+            }
+            What::Weather
+        }
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-language" => What::Menu(Menu::Language),
+        "menu-quick-tile" => What::Menu(Menu::QuickTile(3)),
+        "menu-quick-shortcut" => What::Menu(Menu::QuickShortcut(3)),
         "menu-input-language" => {
             st.input_langs = vec![
                 os::util::InputLang { hkl: 0x0409_0409, code: "EN".into(), name: "English (United States)".into() },
@@ -616,6 +662,10 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         wifi: Some(true),
         scanning: false,
         bluetooth: Some(true),
+        hotspot: Some(false),
+        hotspot_clients: 0,
+        adapters: vec![],
+        adapter: None,
         networks: vec![wifi("Lighthouse", 90, true, true, true), wifi("Harbour Guest", 70, false, false, false), wifi("Library", 40, true, false, false)],
         blocked: false,
         failed: Some("Harbour Guest".into()),
@@ -625,6 +675,9 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
     st.input_lang = os::util::InputLang { hkl: 0x0409_0409, code: "EN".into(), name: "English (United States)".into() };
     st.screens = vec![os::power::Screen { monitor: 1, name: "Display 1".into(), level: 0.7 }];
+    st.monitor_count = 2;
+    st.projection = Some(smooth_core::controls::Projection::Extend);
+    st.nearby_sharing = smooth_core::controls::NearbySharing::MyDevices;
     st.desktops = vec![
         os::desktops::Desktop { id: "1".into(), name: String::new(), wallpaper: String::new(), active: true },
         os::desktops::Desktop { id: "2".into(), name: String::new(), wallpaper: String::new(), active: false },

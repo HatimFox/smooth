@@ -269,6 +269,25 @@ fn rows(l: &mut List, p: Page) {
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
             }
+            l.section(tr("Quick settings"));
+            l.note(tr("Choose the four main tiles at the top of quick settings."));
+            let widest = QuickTile::ALL.iter().map(|&t| l.ui.p.measure(super::quick::tile_name(t), 13.0, 600)).fold(0.0, f32::max);
+            for (slot, name) in [tr("Top left"), tr("Top right"), tr("Bottom left"), tr("Bottom right")].into_iter().enumerate() {
+                l.select(name, "", super::quick::tile_name(cfg.bar.quick_tile(slot)), widest, Menu::QuickTile(slot));
+            }
+            if cfg.bar.quick_tiles != QuickTile::DEFAULT {
+                l.button(tr("Default tiles"), "", tr("Reset"), Act::Set(Rc::new(|c| c.bar.reset_quick_tiles())));
+            }
+            l.section(tr("Quick actions"));
+            l.note(tr("Choose the eight shortcut buttons in quick settings."));
+            let widest = QuickShortcut::ALL.iter().map(|&t| l.ui.p.measure(super::quick::shortcut_name(t), 13.0, 600)).fold(0.0, f32::max);
+            for slot in 0..QuickShortcut::DEFAULT.len() {
+                let title = tr("Button {}").replace("{}", &(slot + 1).to_string());
+                l.select(&title, "", super::quick::shortcut_name(cfg.bar.quick_shortcut(slot)), widest, Menu::QuickShortcut(slot));
+            }
+            if cfg.bar.quick_shortcuts != QuickShortcut::DEFAULT {
+                l.button(tr("Default buttons"), "", tr("Reset"), Act::Set(Rc::new(|c| c.bar.reset_quick_shortcuts())));
+            }
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             if let Some(q) = l.row(tr("App icon size"), "", 250.0) {

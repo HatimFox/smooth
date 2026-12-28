@@ -89,6 +89,8 @@ pub enum Tick {
     SliderHint,
     /// Pointer rested over an app, window preview, or desktop while dragging from another program.
     DragHover,
+    /// Keep Start focused and the native taskbar hidden while a minimized game settles.
+    GameWake,
 }
 
 struct TrayMenu {
@@ -245,6 +247,8 @@ pub struct App {
     lang_recheck: bool,
     /// Spring-loaded target currently hovered during an external OLE drag, with its latest anchor rect.
     pub drag_target: Option<(crate::input::DragTarget, Rect)>,
+    /// Focus-handoff guard while a full-screen game finishes minimizing for Start.
+    game_wake: smooth_core::game::GameWake,
     quit: bool,
 }
 
@@ -274,6 +278,10 @@ impl App {
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
+        st.night_light = util::night_light();
+        st.nearby_sharing = util::nearby_sharing();
+        st.projection = util::projection();
+        st.monitor_count = util::monitors().len().max(1);
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         let to = Services {
@@ -346,6 +354,7 @@ impl App {
             lang_pending: None,
             lang_recheck: false,
             drag_target: None,
+            game_wake: Default::default(),
             quit: false,
         };
         a.tidy();
@@ -764,6 +773,7 @@ impl App {
                 self.dirty |= topic::SOUND;
             }
             Tick::DragHover => self.drag_hover(),
+            Tick::GameWake => self.settle_game_wake(),
         }
     }
 
@@ -789,6 +799,17 @@ impl App {
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
                 // What is in the middle of the screen is a window of its own, and stays next to the others.
                 if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(in_the_middle) {
+                    if self.panel() == Some(&What::Start) && self.game_wake.on_deactivate(Instant::now(), win::any_mouse_down()) == smooth_core::game::Deactivate::Refocus {
+                        if !self.run.trial && self.st.cfg.general.replace_taskbar {
+                            taskbar::cover();
+                        }
+                        if let Some(s) = self.screens.iter().find(|s| s.input == h) {
+                            s.raise();
+                        }
+                        win::focus(h);
+                        win::release_cursor();
+                        return;
+                    }
                     self.close(false);
                 } else if !on {
                     if here(&self.shown.menu) {
@@ -1036,6 +1057,12 @@ impl App {
                     self.dirty |= topic::POWER;
                 }
             }
+            Msg::Projection(projection, count) => {
+                if (st.projection, st.monitor_count) != (projection, count) {
+                    (st.projection, st.monitor_count) = (projection, count);
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Msg::InUse(v) => {
                 st.in_use = v;
                 self.dirty |= topic::PRIVACY;
@@ -1236,6 +1263,15 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::OcrText(Some(text)) => {
+                if text.is_empty() {
+                    self.say(tr("Copy text"), tr("No text found"));
+                } else if self.copy(&text) {
+                    let preview = text.lines().next().unwrap_or(&text);
+                    self.say(tr("Copied"), preview);
+                }
+            }
+            Msg::OcrText(None) => {}
         }
     }
 
@@ -1308,6 +1344,8 @@ impl App {
         }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
+        self.st.monitor_count = util::monitors().len().max(1);
+        self.st.projection = util::projection();
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
         if crate::icons::SIZE.swap(px, Relaxed) != px {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
@@ -1512,6 +1550,38 @@ impl App {
         }
     }
 
+    fn is_known_game(&self, h: isize) -> bool {
+        let exe = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.to_lowercase()).unwrap_or_default();
+        exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe)
+    }
+
+    fn settle_game_wake(&mut self) {
+        let now = Instant::now();
+        if self.panel() != Some(&What::Start) || !self.game_wake.active(now) {
+            self.game_wake.clear();
+            return;
+        }
+        if !self.run.trial && self.st.cfg.general.replace_taskbar {
+            taskbar::cover();
+        }
+        let game = self.game_wake.game();
+        if game != 0 && wins::exists(game) && !wins::is_minimized(game) && wins::fullscreen(game).is_some() {
+            wins::minimize(game);
+        }
+        if let Some(h) = self.shown.panel.as_ref().and_then(|p| self.screen(p.monitor)).map(|s| s.input) {
+            if let Some(s) = self.screens.iter().find(|s| s.input == h) {
+                s.raise();
+            }
+            if wins::foreground() != h && !win::any_mouse_down() {
+                win::focus(h);
+                win::release_cursor();
+            }
+        }
+        if let Some(ms) = self.game_wake.next_check(now) {
+            self.later(Tick::GameWake, ms);
+        }
+    }
+
     /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
@@ -1530,13 +1600,18 @@ impl App {
                 covered.push(s.m.id);
             }
         }
-        let front_is_game = !covered.is_empty() && {
-            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
-            wins::fullscreen(front).is_some() && known || wins::game_running()
-        };
+        let front_is_game = !covered.is_empty() && (wins::fullscreen(front).is_some() && self.is_known_game(front) || wins::game_running());
         let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
-        let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
+        let waking_panel = self.panel() == Some(&What::Start) && self.game_wake.active(Instant::now());
+        keys::DEAF.store(front_is_game && front != 0 && wins::elevated(wins::pid(util::hwnd(front))), Relaxed);
+        let game = smooth_core::game::step_aside(smooth_core::game::GameState {
+            enabled: self.st.cfg.games.step_aside,
+            was_game: self.game,
+            covered: !covered.is_empty(),
+            front_is_game,
+            front_is_shell_overlay,
+            waking_panel,
+        });
         if game != self.game {
             self.game = game;
             if game {
@@ -1713,7 +1788,32 @@ impl App {
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
-        if self.game && matches!(what, What::Start | What::Switcher) {
+        let front = wins::foreground();
+        let own_or_shell = front == 0 || self.is_own_window(front) || wins::shell_overlay(front) || wins::is_shell(wins::pid(util::hwnd(front)));
+        let minimize_game = !self.run.hands_off
+            && what == What::Start
+            && smooth_core::game::should_minimize_on_start(self.game, wins::fullscreen(front).is_some(), self.is_known_game(front), wins::game_running(), win::cursor_confined(), own_or_shell);
+        if minimize_game {
+            self.before = front;
+            self.covered.clear();
+            self.game_wake.start(front, Instant::now());
+            if self.game {
+                self.game = false;
+                self.take_keys();
+                self.reserve();
+                for s in &self.screens {
+                    s.vanish(false);
+                }
+            }
+            wins::minimize(front);
+            win::release_cursor();
+            if !self.run.trial && self.st.cfg.general.replace_taskbar {
+                taskbar::cover();
+                self.later(Tick::Cover, 250);
+            }
+            self.later(Tick::GameWake, 120);
+            self.after(Tick::Windows, 150);
+        } else if self.game && matches!(what, What::Start | What::Switcher) {
             if let Some(screen) = self.screen(monitor) {
                 screen.vanish(false);
             }
@@ -1735,18 +1835,19 @@ impl App {
         self.dirty |= topic::VIEW;
         // A game can keep recentering the pointer until it loses foreground focus.
         let switcher = what == What::Switcher;
-        if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(wins::foreground()).is_some() || win::cursor_confined()) {
+        if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(front).is_some() || win::cursor_confined()) {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
-                let front = wins::foreground();
                 if front != h {
-                    if !self.screens.iter().any(|s| s.input == front) {
+                    if !minimize_game && !self.screens.iter().any(|s| s.input == front) {
                         self.before = front;
                     }
                     win::focus(h);
                 }
-                if switcher && wins::foreground() == h {
+                if (switcher || what == What::Start) && (wins::foreground() == h || minimize_game || win::cursor_confined()) {
                     win::release_cursor();
-                    self.switch_cursor = Some(self.pointer());
+                    if switcher {
+                        self.switch_cursor = Some(self.pointer());
+                    }
                 }
             }
         }
@@ -1791,7 +1892,15 @@ impl App {
                     }
                     Quick::Main => {
                         let _ = self.to.net.send(net::Cmd::Refresh);
+                        self.st.night_light = util::night_light();
+                        self.st.nearby_sharing = util::nearby_sharing();
+                        self.st.projection = util::projection();
+                        self.st.monitor_count = util::monitors().len().max(1);
                         self.refresh_input_lang();
+                    }
+                    Quick::Project => {
+                        self.st.projection = util::projection();
+                        self.st.monitor_count = util::monitors().len().max(1);
                     }
                     _ => {}
                 }
@@ -1824,6 +1933,8 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.game_wake.clear();
+        self.cancel(Tick::GameWake);
         self.clear_tray_menu();
         self.close_menu();
         self.shown.tip = None;
@@ -2370,14 +2481,6 @@ impl App {
     }
 }
 
-/// Whether Smooth should step aside for a game.
-/// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
-/// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
-/// instead of opening Smooth's bar and Start menu underneath it.
-fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
-    enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
-}
-
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
@@ -2398,24 +2501,6 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 mod tests {
     use super::*;
 
-    #[test]
-    fn step_aside_survives_native_start_menu_until_focus_leaves() {
-        // Enter game mode when a fullscreen game covers a screen.
-        assert!(step_aside_game(true, false, true, true, false));
-        // Native Start opens over a borderless fullscreen game (still covered) -> stay stepped aside.
-        assert!(step_aside_game(true, true, true, false, true));
-        // Native Start opens after an exclusive fullscreen game minimizes (not covered) -> stay stepped aside.
-        assert!(step_aside_game(true, true, false, false, true));
-        // Focus leaves native Start for the desktop or a regular app -> exit game mode.
-        assert!(!step_aside_game(true, true, false, false, false));
-        assert!(!step_aside_game(true, true, true, false, false));
-        // Native Start opened outside a game (or over a non-game fullscreen video) -> never enter game mode.
-        assert!(!step_aside_game(true, false, false, false, true));
-        assert!(!step_aside_game(true, false, true, false, true));
-        // Disabling the setting exits game mode immediately even while native Start is open.
-        assert!(!step_aside_game(false, true, true, true, false));
-        assert!(!step_aside_game(false, true, true, false, true));
-    }
     #[test]
     fn stale_levels_after_pause_are_ignored() {
         let live = [0.7, 0.5, 0.9, 0.4, 0.6];

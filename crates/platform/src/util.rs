@@ -111,6 +111,9 @@ pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<(
 pub fn reg_set_u32(root: HKEY, path: &str, name: &str, value: u32) -> Result<()> {
     unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_DWORD.0, Some(&value as *const _ as _), 4).ok() }
 }
+pub fn reg_set_bytes(root: HKEY, path: &str, name: &str, value: &[u8]) -> Result<()> {
+    unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_BINARY.0, Some(value.as_ptr() as _), value.len() as u32).ok() }
+}
 pub fn reg_delete(root: HKEY, path: &str, name: &str) {
     unsafe {
         let _ = RegDeleteKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name));
@@ -133,6 +136,81 @@ pub fn short_path(p: &std::path::Path) -> String {
     } else {
         text(&b[..n])
     }
+}
+
+const NIGHT_LIGHT_KEYS: [&str; 2] = [
+    r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate",
+    r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\Cache\DefaultAccount\$$windows.data.bluelightreduction.bluelightreductionstate\Current",
+];
+
+fn night_light_blob() -> Option<(&'static str, Vec<u8>)> {
+    NIGHT_LIGHT_KEYS.into_iter().find_map(|key| Some((key, reg_bytes(HKEY_CURRENT_USER, key, "Data")?)))
+}
+
+/// Whether Windows Night Light is currently active, or `None` if unavailable.
+pub fn night_light() -> Option<bool> {
+    let (_, data) = night_light_blob()?;
+    smooth_core::night_light::is_enabled(&data)
+}
+
+/// Toggle Windows Night Light via its CloudStore state key; returns the new state when changed.
+pub fn toggle_night_light() -> Option<bool> {
+    let (key, data) = night_light_blob()?;
+    let (next, on) = smooth_core::night_light::toggle(&data)?;
+    reg_set_bytes(HKEY_CURRENT_USER, key, "Data", &next).ok()?;
+    Some(on)
+}
+
+const CDP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CDP";
+
+/// Current Windows Nearby Sharing mode.
+pub fn nearby_sharing() -> smooth_core::controls::NearbySharing {
+    let policy = reg_u32(HKEY_CURRENT_USER, CDP_KEY, "NearShareChannelUserAuthzPolicy").unwrap_or(0);
+    smooth_core::controls::NearbySharing::from_policy(policy)
+}
+
+/// Updates Windows Nearby Sharing mode in the user's CDP registry settings.
+pub fn set_nearby_sharing(mode: smooth_core::controls::NearbySharing) -> Option<smooth_core::controls::NearbySharing> {
+    let policy = mode.policy();
+    reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "NearShareChannelUserAuthzPolicy", policy).ok()?;
+    if mode.active() && reg_u32(HKEY_CURRENT_USER, CDP_KEY, "RomeSdkChannelUserAuthzPolicy") == Some(0) {
+        let _ = reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "RomeSdkChannelUserAuthzPolicy", 1);
+    }
+    if mode.active() || reg_u32(HKEY_CURRENT_USER, CDP_KEY, "CdpSessionUserAuthzPolicy").is_some() {
+        let _ = reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "CdpSessionUserAuthzPolicy", policy);
+    }
+    Some(mode)
+}
+
+/// Current Windows display projection topology (`PC screen only`, `Duplicate`, `Extend`, `Second screen only`).
+pub fn projection() -> Option<smooth_core::controls::Projection> {
+    use windows::Win32::Devices::Display::*;
+    let (mut paths, mut modes) = (0u32, 0u32);
+    unsafe {
+        if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut paths, &mut modes) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut path_buf = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode_buf = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        let mut topology = DISPLAYCONFIG_TOPOLOGY_ID(0);
+        if QueryDisplayConfig(QDC_DATABASE_CURRENT, &mut paths, path_buf.as_mut_ptr(), &mut modes, mode_buf.as_mut_ptr(), Some(&mut topology)) != ERROR_SUCCESS {
+            return None;
+        }
+        smooth_core::controls::Projection::from_topology(topology.0)
+    }
+}
+
+/// Switches the active Windows display projection topology.
+pub fn set_projection(mode: smooth_core::controls::Projection) -> bool {
+    use smooth_core::controls::Projection;
+    use windows::Win32::Devices::Display::*;
+    let flag = match mode {
+        Projection::Internal => SDC_TOPOLOGY_INTERNAL,
+        Projection::Clone => SDC_TOPOLOGY_CLONE,
+        Projection::Extend => SDC_TOPOLOGY_EXTEND,
+        Projection::External => SDC_TOPOLOGY_EXTERNAL,
+    };
+    unsafe { SetDisplayConfig(None, None, SDC_APPLY | flag) == ERROR_SUCCESS.0 as i32 }
 }
 
 /// Whether decimals are written with a comma, as the region settings of Windows have it.

@@ -234,6 +234,13 @@ pub fn icon(id: &str, px: i32) -> Option<Pixels> {
     if let Some(app) = id.strip_prefix(STEAM) {
         return steam_icon(app, px);
     }
+    // Extract straight from `.exe`/`.ico` files first so we bypass `IShellItemImageFactory`, which
+    // wraps small legacy icons (e.g. 32x32 Java icons) in an unwanted white square border.
+    if id.contains(":\\") && Path::new(id).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("ico")) {
+        if let Some(p) = extract_from_file(id, 0, px) {
+            return Some(image::trim(p));
+        }
+    }
     unsafe {
         let it = item(id).ok()?;
         if let Some(p) = drawn(&it, px) {
@@ -241,9 +248,23 @@ pub fn icon(id: &str, px: i32) -> Option<Pixels> {
         }
         let f: IShellItemImageFactory = it.cast().ok()?;
         let b = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
-        let p = image::from_hbitmap(b);
+        let mut p = image::from_hbitmap(b);
         let _ = DeleteObject(b.into());
+        if let Some(ref mut pix) = p {
+            smooth_core::icon::strip_shell_frame(&mut pix.bgra, pix.w as usize, pix.h as usize);
+        }
         p.map(image::trim)
+    }
+}
+fn extract_from_file(path: &str, index: i32, px: i32) -> Option<Pixels> {
+    unsafe {
+        let mut h = HICON::default();
+        if SHDefExtractIconW(&HSTRING::from(path), index, 0, Some(&mut h), None, px as u32) != S_OK || h.is_invalid() {
+            return None;
+        }
+        let p = image::from_hicon(h);
+        let _ = DestroyIcon(h);
+        p
     }
 }
 /// Is there an icon in this program? Some only give one to their windows.
@@ -257,15 +278,20 @@ fn drawn(it: &IShellItem, px: i32) -> Option<Pixels> {
         let x: IExtractIconW = it.BindToHandler(None, &BHID_SFUIObject).ok()?;
         let (mut path, mut index, mut flags) = ([0u16; 1024], 0, 0);
         x.GetIconLocation(GIL_FORSHELL, &mut path, &mut index, &mut flags).ok()?;
-        let mut h = HICON::default();
         if flags & GIL_NOTFILENAME == 0 {
-            SHDefExtractIconW(PCWSTR(path.as_ptr()), index, 0, Some(&mut h), None, px as u32).ok().ok()?;
+            let loc = crate::util::text(&path);
+            let file = if loc == "%1" { it.GetDisplayName(SIGDN_FILESYSPATH).map(take).ok()? } else { loc };
+            extract_from_file(&file, index, px)
         } else {
+            let mut h = HICON::default();
             x.Extract(PCWSTR(path.as_ptr()), index as u32, Some(&mut h), None, px as u32).ok()?;
+            if h.is_invalid() {
+                return None;
+            }
+            let p = image::from_hicon(h);
+            let _ = DestroyIcon(h);
+            p
         }
-        let p = image::from_hicon(h);
-        let _ = DestroyIcon(h);
-        p
     }
 }
 /// A small preview of a file: the picture itself, a page, a video frame, or else its icon.
