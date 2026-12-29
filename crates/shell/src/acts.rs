@@ -389,18 +389,58 @@ impl App {
                 });
             }
             Act::Connect(ssid, ask) => {
+                let enterprise = self.st.net.networks.iter().find(|w| w.ssid == ssid).is_some_and(|w| w.security.is_enterprise() && !w.known);
+                if enterprise {
+                    self.forget_password();
+                    self.close(false);
+                    util::thread("open", || {
+                        util::open("ms-settings:network-wifi");
+                    });
+                    return;
+                }
                 if ask {
-                    self.st.drafts.insert(Field::WifiPassword, TextBox::default());
-                    self.st.wifi_ask = Some(ssid);
+                    if self.st.wifi_ui.open_password(&ssid) == smooth_core::net::OpenPassword::ResetDraft {
+                        self.st.drafts.insert(Field::WifiPassword, TextBox::default());
+                    }
+                    self.show_focus(None);
                     self.set_field(Some(Field::WifiPassword));
-                    self.dirty |= topic::VIEW;
+                    self.dirty |= topic::VIEW | topic::EDIT;
                 } else {
-                    self.st.wifi_ask = None;
+                    self.forget_password();
+                    self.set_field(None);
                     let _ = self.to.net.send(net::Cmd::Connect(ssid, None));
+                    self.dirty |= topic::VIEW;
                 }
             }
+            Act::CancelWifiPassword => {
+                self.st.wifi_ui.cancel_password();
+                self.st.drafts.remove(&Field::WifiPassword);
+                if self.st.field == Some(Field::WifiPassword) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::ToggleWifiPassword => {
+                self.st.wifi_ui.toggle_password();
+                self.show_focus(None);
+                self.set_field(Some(Field::WifiPassword));
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
             Act::Disconnect => {
+                self.forget_password();
                 let _ = self.to.net.send(net::Cmd::Disconnect);
+                self.dirty |= topic::VIEW;
+            }
+            Act::ForgetWifi(target) => {
+                if let smooth_core::net::ForgetStep::Confirmed(profile) = self.st.wifi_ui.click_forget(&target) {
+                    self.forget_password();
+                    let _ = self.to.net.send(net::Cmd::Forget(profile));
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::CancelForgetWifi => {
+                self.st.wifi_ui.cancel_forget();
+                self.dirty |= topic::VIEW;
             }
             Act::Output(id) => {
                 self.st.sound.device.clone_from(&id);
@@ -739,12 +779,13 @@ impl App {
                 }
             }
             Field::WifiPassword => {
-                if let Some(ssid) = self.st.wifi_ask.take() {
-                    let _ = self.to.net.send(net::Cmd::Connect(ssid, Some(self.st.draft(f).to_string())));
+                let pw = self.st.draft(f).to_string();
+                if let Some(ssid) = self.st.wifi_ui.submit_password(&pw) {
+                    let _ = self.to.net.send(net::Cmd::Connect(ssid, Some(pw)));
+                    clear(self);
+                    self.set_field(None);
+                    self.dirty |= topic::VIEW | topic::EDIT;
                 }
-                clear(self);
-                self.set_field(None);
-                self.dirty |= topic::VIEW;
             }
             Field::Town => {
                 if let Some(t) = self.st.towns.first().cloned() {

@@ -100,6 +100,11 @@ To keep a notification-area icon on the bar, open quick settings and choose *Pin
 You can also use *Settings → Bar → Tray icons*. Pinned icons appear together while their apps are running.
 Drag the group to move it. When space runs out, select the count to see the rest in quick settings.
 
+Turn on *Settings → Bar → Islands → Phone* for the battery of your phone and the number of its notifications. The panel lists what happened on it
+lately, notifications and photos, and has a button for sending files. You can also drop files on the island; Windows then asks who gets them, and
+Phone Link is one of the choices. All of this comes from Phone Link, the app of Windows. Without it, a phone paired over Bluetooth still shows
+its battery while it is connected.
+
 ## Your taskbar always comes back
 
 Replacing a part of the system is only acceptable if it can never leave you without one.

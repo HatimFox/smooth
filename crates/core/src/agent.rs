@@ -574,6 +574,7 @@ fn parse_single_clause(raw: &str, cfg: &Config, ar: bool) -> Option<(AgentAction
             (&["wallpaper", "الخلفيه", "خلفيات"], Island::Wallpaper, "Wallpaper", "الخلفيات"),
             (&["ai limits", "حدود الذكاء"], Island::Ai, "AI limits", "حدود الذكاء الاصطناعي"),
             (&["show desktop", "اظهار سطح المكتب"], Island::ShowDesktop, "Show desktop", "إظهار سطح المكتب"),
+            (&["phone", "phone link", "الهاتف", "هاتف", "الجوال", "موبايل"], Island::Phone, "Phone", "الهاتف"),
         ];
         for (keys, island, en_name, ar_name) in islands {
             if has_any(&n, keys) {

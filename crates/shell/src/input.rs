@@ -770,6 +770,7 @@ impl App {
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
         }
+        self.refresh_input_lang();
         self.dirty |= topic::EDIT;
     }
     fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
@@ -779,7 +780,8 @@ impl App {
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
         let sh = self.gfx.shared.clone();
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
-        let shown = if matches!(f, Field::WifiPassword | Field::CompanionApiKey) { "•".repeat(t.len()) } else { t.text.clone() };
+        let secret = f == Field::CompanionApiKey || (f == Field::WifiPassword && !self.st.wifi_ui.show_password);
+        let shown = if secret { "•".repeat(t.len()) } else { t.text.clone() };
         t.place(sh.char_at(&shown, size, 400, x - left), select);
         self.dirty |= topic::EDIT;
     }
@@ -1343,9 +1345,10 @@ impl App {
                 // Give live hover + dock magnification feedback so the user sees what they are pointing at.
                 self.drag_visual(n, hit, x);
 
+                let over_phone = self.over_phone(n, hit);
                 let over_pill = matches!(hit, Some((Slot::Bar(Island::Pill), _)));
                 let over_home = matches!(hit, Some((Slot::Pop, _)) | Some((Slot::Bar(Island::Pill), _))) && self.panel() == Some(&What::Home);
-                let can_drop = smooth_core::drag::accepts_drop(self.st.cfg.home.stash, over_pill, over_home);
+                let can_drop = smooth_core::drag::accepts_drop(self.st.cfg.home.stash, over_pill, over_home, over_phone);
                 crate::drop::CAN_DROP.store(can_drop, Relaxed);
 
                 if smooth_core::drag::opens_stash(self.st.cfg.home.stash, over_pill, crate::take::OURS.load(Relaxed), self.shown.panel.is_some(), self.soft, self.panel() == Some(&What::Home)) {
@@ -1387,12 +1390,35 @@ impl App {
             }
             None => {
                 crate::drop::CAN_DROP.store(false, Relaxed);
+                self.let_go_of_phone();
                 self.drag_target = None;
                 self.cancel(Tick::DragHover);
                 self.drag_visual(n, None, 0.0);
                 self.after(Tick::Unhover, 350);
             }
         }
+    }
+    fn over_phone(&mut self, n: usize, hit: Option<(Slot, Option<Place>)>) -> bool {
+        let over_island = matches!(hit, Some((Slot::Bar(Island::Phone), _)));
+        let over_panel = matches!(hit, Some((Slot::Pop, _))) && self.panel() == Some(&What::Widget(Island::Phone));
+        let on = self.st.phone.feature(smooth_core::phone::Kind::Files).is_some() && (over_island || over_panel);
+        if on != self.st.phone_drop {
+            self.st.phone_drop = on;
+            self.dirty |= topic::PHONE;
+        }
+        if on && !crate::take::OURS.load(Relaxed) && (self.shown.panel.is_none() || (self.soft && self.panel() != Some(&What::Widget(Island::Phone)))) {
+            if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Phone)) {
+                self.open_soft(What::Widget(Island::Phone), m, r);
+            }
+        }
+        on
+    }
+    fn let_go_of_phone(&mut self) -> bool {
+        let was = std::mem::replace(&mut self.st.phone_drop, false);
+        if was {
+            self.dirty |= topic::PHONE;
+        }
+        was
     }
     /// Mirror hover highlight and dock magnification while dragging over the bar.
     fn drag_visual(&mut self, n: usize, hit: Option<(Slot, Option<Place>)>, x: f32) {
@@ -1489,7 +1515,14 @@ impl App {
             }
         }
     }
-    pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
+    pub fn dropped(&mut self, h: isize, files: Vec<String>, text: Option<String>) {
+        if self.let_go_of_phone() {
+            if !files.is_empty() {
+                crate::jobs::pack(&self.link, h, files);
+            }
+            self.after(Tick::Unhover, 1200);
+            return;
+        }
         use smooth_core::stash::StashKind;
         if !files.is_empty() {
             self.keep(StashKind::Files(files));

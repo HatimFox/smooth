@@ -250,6 +250,10 @@ pub enum Act {
     Project(smooth_core::controls::Projection),
     Connect(String, bool),
     Disconnect,
+    CancelWifiPassword,
+    ToggleWifiPassword,
+    ForgetWifi(String),
+    CancelForgetWifi,
     Output(String),
     Mixer,
     Displays,
@@ -483,6 +487,9 @@ pub struct State {
     pub update: Update,
     pub wallpaper: Option<Rc<Bitmap>>,
     pub wallpapers: Vec<String>,
+    pub phone: smooth_core::phone::Phone,
+    pub phone_pictures: Vec<Option<Rc<Bitmap>>>,
+    pub phone_drop: bool,
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
 
@@ -499,7 +506,7 @@ pub struct State {
     /// Which of them, in search, in that list and in the switcher.
     pub selected: usize,
     pub screen_day: i64,
-    pub wifi_ask: Option<String>,
+    pub wifi_ui: smooth_core::net::WifiUi,
     pub switch: Vec<isize>,
     pub monitor: isize,
     /// The main one of the screens with a bar.
@@ -589,6 +596,9 @@ impl State {
             update: Update::default(),
             wallpaper: None,
             wallpapers: vec![],
+            phone: Default::default(),
+            phone_pictures: vec![],
+            phone_drop: false,
             recent: vec![],
             timer: None,
             tab: Tab::Stash,
@@ -601,7 +611,7 @@ impl State {
             sort: Sort::All,
             selected: 0,
             screen_day: 0,
-            wifi_ask: None,
+            wifi_ui: Default::default(),
             switch: vec![],
             monitor: 0,
             main: 0,
@@ -648,7 +658,7 @@ impl State {
         let (id, name) = (&n.aumid, &n.app);
         let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
         let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
-        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
+        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(if smooth_core::phone::sent(id) { smooth_core::phone::APP } else { id }, |a| &a.id).to_string()
     }
     pub fn app_name(&self, id: &str) -> String {
         if let Some(a) = self.app(id) {

@@ -20,9 +20,9 @@ pub enum AppOutcome {
 }
 
 /// Whether Smooth accepts dropping dragged files or text at the current pointer target.
-/// Only the pill and Home stash accept drops; hovering over apps or previews spring-loads them instead.
-pub fn accepts_drop(stash_enabled: bool, over_pill: bool, over_home: bool) -> bool {
-    stash_enabled && (over_pill || over_home)
+/// Only the pill, Home stash, and Phone island/panel accept drops; hovering over apps or previews spring-loads them instead.
+pub fn accepts_drop(stash_enabled: bool, over_pill: bool, over_home: bool, over_phone: bool) -> bool {
+    over_phone || (stash_enabled && (over_pill || over_home))
 }
 
 /// Whether hovering the pill with dragged data should open the Home stash softly.
@@ -57,12 +57,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_pill_and_home_accept_stash_drops() {
-        // Hovering over app icons or previews must not accept a stash drop.
-        assert!(!accepts_drop(true, false, false));
-        assert!(accepts_drop(true, true, false));
-        assert!(accepts_drop(true, false, true));
-        assert!(!accepts_drop(false, true, true));
+    fn only_pill_home_and_phone_accept_drops() {
+        // Hovering over app icons or previews must not accept a drop.
+        assert!(!accepts_drop(true, false, false, false));
+        assert!(accepts_drop(true, true, false, false));
+        assert!(accepts_drop(true, false, true, false));
+        assert!(!accepts_drop(false, true, true, false));
+        // Phone accepts file drops even when Home stash is turned off.
+        assert!(accepts_drop(false, false, false, true));
+        assert!(accepts_drop(true, false, false, true));
     }
 
     #[test]

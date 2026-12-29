@@ -24,6 +24,7 @@ pub mod looks;
 pub mod net;
 pub mod night_light;
 pub mod ocr;
+pub mod phone;
 pub mod quickadd;
 pub mod release;
 pub mod removal;

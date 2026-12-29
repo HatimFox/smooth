@@ -114,6 +114,7 @@ pub enum Island {
     Wallpaper,
     Tray,
     ShowDesktop,
+    Phone,
 }
 
 impl Island {
@@ -132,6 +133,7 @@ impl Island {
         Island::Wallpaper,
         Island::Tray,
         Island::ShowDesktop,
+        Island::Phone,
     ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
@@ -673,7 +675,7 @@ impl Config {
     }
     /// Does anything need the notifications of other programs? If not, nobody reads them.
     pub fn reads_notifications(&self) -> bool {
-        self.home.notifications || self.alerts.in_pill || self.alerts.codes
+        self.home.notifications || self.alerts.in_pill || self.alerts.codes || self.bar.order.contains(&Island::Phone)
     }
     pub fn repair(&mut self) {
         // A language this version does not have, from a newer one or a typo, follows the system.
@@ -887,5 +889,16 @@ mod tests {
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert_eq!(saved.companion, c.companion);
         assert!(saved.bar.order.contains(&Island::Companion));
+    }
+
+    #[test]
+    fn the_phone_is_off_until_asked_for() {
+        let mut c = Config::default();
+        assert!(!c.bar.order.contains(&Island::Phone));
+        (c.home.notifications, c.alerts.in_pill, c.alerts.codes) = (false, false, false);
+        assert!(!c.reads_notifications());
+        c.bar.order.push(Island::Phone);
+        assert!(c.reads_notifications());
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 }

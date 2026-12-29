@@ -4,6 +4,7 @@ pub mod clips;
 pub mod companion;
 pub mod home;
 pub mod menu;
+pub mod phone;
 pub mod quick;
 pub mod settings;
 pub mod start;
@@ -46,6 +47,7 @@ pub mod topic {
     pub const INPUT_LANG: u32 = 1 << 25;
     pub const DESKTOPS: u32 = 1 << 26;
     pub const COMPANION: u32 = 1 << 27;
+    pub const PHONE: u32 = 1 << 28;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -92,6 +94,8 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
+        What::Island(I::Phone) => PHONE | NOTES,
+        What::Widget(I::Phone) => PHONE | NOTES | ICONS | CLOCK | VIEW,
         What::Widget(_) => VIEW,
         What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,

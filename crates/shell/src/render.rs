@@ -262,6 +262,32 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             What::Weather
         }
+        "phone" | "phone-away" | "phone-none" | "phone-setup" | "phone-bar" => {
+            calls(st);
+            if name == "phone-away" {
+                st.phone.connected = false;
+                st.phone.battery = None;
+                st.phone.events.clear();
+                st.phone_pictures.clear();
+                st.notes.retain(|n| !smooth_core::phone::sent(&n.aumid));
+            } else if name == "phone-none" || name == "phone-setup" {
+                st.phone = Default::default();
+                if name == "phone-setup" {
+                    st.phone.setup = vec![
+                        smooth_core::phone::Setup { name: "Android™".into(), link: "ms-phone:fre?devicetype=Android".into() },
+                        smooth_core::phone::Setup { name: "iPhone®".into(), link: "ms-phone:fre?devicetype=iOS".into() },
+                    ];
+                }
+                st.phone_pictures.clear();
+                st.notes.retain(|n| !smooth_core::phone::sent(&n.aumid));
+            }
+            if name == "phone-bar" {
+                st.cfg.bar.order.retain(|i| !matches!(i, Island::Wallpaper | Island::Github | Island::Ai));
+                st.cfg.bar.order.insert(0, Island::Phone);
+                return Some(vec![]);
+            }
+            What::Widget(Island::Phone)
+        }
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-language" => What::Menu(Menu::Language),
@@ -813,8 +839,9 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
     };
-    let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
-    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
+    let wifi =
+        |s: &str, signal, secure, security, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, security, known, connected, profile: if known { s.into() } else { String::new() } };
+    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery, phone: false };
     st.net = os::net::Net {
         online: true,
         name: "Lighthouse".into(),
@@ -822,17 +849,26 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         bars: 3,
         wifi: Some(true),
         scanning: false,
+        scanned_once: true,
         bluetooth: Some(true),
         hotspot: Some(false),
         hotspot_clients: 0,
         adapters: vec![],
         adapter: None,
-        networks: vec![wifi("Lighthouse", 90, true, true, true), wifi("Harbour Guest", 70, false, false, false), wifi("Library", 40, true, false, false)],
+        networks: vec![
+            wifi("Lighthouse", 90, true, smooth_core::net::Security::Wpa3, true, true),
+            wifi("Harbour Guest", 70, false, smooth_core::net::Security::Open, false, false),
+            wifi("Library", 40, true, smooth_core::net::Security::Wpa2, false, false),
+        ],
         blocked: false,
+        connecting: None,
         failed: Some("Harbour Guest".into()),
+        band: Some("5 GHz"),
+        channel: Some(36),
+        link_kbps: Some(866_700),
         devices: vec![bt("Headphones", true, Some(80)), bt("Keyboard", false, None)],
     };
-    st.wifi_ask = Some("Library".into());
+    st.wifi_ui.ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
     st.input_lang = os::util::InputLang { hkl: 0x0409_0409, code: "EN".into(), name: "English (United States)".into() };
     st.screens = vec![os::power::Screen { monitor: 1, name: "Display 1".into(), level: 0.7 }];
@@ -910,4 +946,40 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st
+}
+
+fn calls(st: &mut State) {
+    use smooth_core::phone::{Event, Feature, Kind, Phone};
+    let f = |kind, name: &str, link: &str| Feature { kind, name: name.into(), link: link.into() };
+    let e = |title: &str, when: &str, link: &str| Event { title: title.into(), when: when.into(), link: link.into(), picture: None };
+    st.phone = Phone {
+        name: "Pocket 5".into(),
+        connected: true,
+        battery: Some(76),
+        state: String::new(),
+        features: vec![
+            f(Kind::Screen, "Open phone screen", "ms-phone:remoting"),
+            f(Kind::Messages, "Messages", "ms-phone:messages"),
+            f(Kind::Calls, "Calls", "ms-phone:calling"),
+            f(Kind::Photos, "Photos", "ms-phone:photos"),
+            f(Kind::Files, "Send files", "ms-phone:filetransfer"),
+        ],
+        events: vec![e("New photo", "Today at 14:25", "ms-phone:photos?a"), e("Photo", "Saturday at 18:51", "ms-phone:photos?b")],
+        setup: vec![],
+    };
+    st.phone_pictures =
+        ["Screen\\img105", "Wallpaper\\ThemeC\\img30"].iter().map(|name| os::image::load(&format!("C:\\Windows\\Web\\{name}.jpg"), 96).ok().map(|p| Bitmap::new(p.w, p.h, p.bgra))).collect();
+    let utc = os::util::now();
+    let note = |id, app: &str, tag: &str, title: &str, body: &str, ago| os::notify::Note {
+        id,
+        app: app.into(),
+        aumid: format!("Microsoft.YourPhone_8wekyb3d8bbwe!YourPhoneNotifications_{tag}"),
+        title: title.into(),
+        body: body.into(),
+        at: utc - ago,
+        face: None,
+        link: Some(smooth_core::phone::NOTES.into()),
+    };
+    st.notes.insert(0, note(12, "Parcels", "parcels", "Your parcel is waiting", "Locker 14, until Thursday", 3600));
+    st.notes.insert(0, note(11, "Chat", "chat", "Ola", "I am at the station, see you in ten minutes.", 120));
 }

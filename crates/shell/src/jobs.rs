@@ -68,6 +68,8 @@ pub enum Msg {
     /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
     Wallpapers(Vec<String>),
+    Phone(smooth_core::phone::Phone, Vec<Option<Pixels>>),
+    Parcel(isize, Option<os::share::Parcel>),
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
@@ -325,6 +327,21 @@ pub fn recent(link: &Link) {
 pub fn wallpapers(link: &Link) {
     let link = link.clone();
     thread("wallpapers", move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
+}
+/// Reports the phone, and again whenever it changes; decodes its pictures away from the interface.
+pub fn phone(link: &Link) {
+    let link = link.clone();
+    os::phone::watch(Arc::new(move |p| {
+        let pictures = p.events.iter().map(|e| e.picture.as_deref().and_then(|b| os::image::decode(b, 96).ok())).collect();
+        link.send(Msg::Phone(p, pictures));
+    }));
+}
+/// Prepares files for the share window of Windows, away from the interface.
+pub fn pack(link: &Link, window: isize, files: Vec<String>) {
+    let link = link.clone();
+    thread("share", move || {
+        link.send(Msg::Parcel(window, os::share::pack(&files)));
+    });
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);

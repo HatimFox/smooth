@@ -75,6 +75,7 @@ pub mod g {
     pub const SPEED: char = '\u{EC4A}';
     pub const CODE: char = '\u{E943}';
     pub const HOME: char = '\u{E80F}';
+    pub const EYE: char = '\u{E7B3}';
     pub const HIDE: char = '\u{ED1A}';
     pub const WINDOW: char = '\u{E8A7}';
     pub const DESKTOPS: char = '\u{E7C4}';
@@ -93,6 +94,11 @@ pub mod g {
     pub const EDIT: char = '\u{E70F}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
+    pub const PHONE: char = '\u{E8EA}';
+    pub const SEND: char = '\u{E724}';
+    pub const MIRROR: char = '\u{E8A7}';
+    pub const MESSAGE: char = '\u{E8BD}';
+    pub const CALL: char = '\u{E717}';
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 }
@@ -205,6 +211,7 @@ pub enum Kind {
     Primary,
     Normal,
     Quiet,
+    Danger,
 }
 
 impl<'a, 'p> Ui<'a, 'p> {
@@ -265,6 +272,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             Kind::Primary => (self.c.accent, self.c.on_accent),
             Kind::Normal => (self.c.track, self.c.text),
             Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
+            Kind::Danger => (self.c.bad, Color::WHITE),
         };
         let q = (r.h / 2.0).min(14.0);
         self.p.fill(r, q, bg);
@@ -345,7 +353,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
-        let secret = matches!(f, Field::WifiPassword | Field::CompanionApiKey);
+        let secret = f == Field::CompanionApiKey || (f == Field::WifiPassword && !self.st.wifi_ui.show_password);
         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
         let shown = mask(if on { t.display_text() } else { t.text.clone() });
         if shown.is_empty() {

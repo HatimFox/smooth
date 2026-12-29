@@ -62,22 +62,32 @@ fn stamp() -> Option<(Stamp, Option<Stamp>)> {
 /// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
 /// from the last time.
 fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
-    const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
+    const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime, (SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = h.RecordId AND a.AssetKey = 'DisplayName'), (SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = h.RecordId AND a.AssetKey = 'LaunchArgs') FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
     let db = Db::open(&database()?)?;
     let mut out = vec![];
     for id in ids {
-        let Some([xml, sender, at]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 3]>::try_from(r).ok()) else { continue };
+        let Some([xml, sender, at, called, leads]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 5]>::try_from(r).ok()) else { continue };
         let mut lines = lines(&xml);
         let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
+        let phone = smooth_core::phone::sent(&sender);
+        let name = || {
+            let own = crate::apps::sender_name(&sender);
+            // The apps of a phone are no apps here, only Phone Link has told Windows what they are called.
+            if own.is_empty() && !called.starts_with("ms-resource:") {
+                called
+            } else {
+                own
+            }
+        };
         out.push(Note {
             id: *id,
-            app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
+            app: known.iter().find(|n| n.aumid == sender).map_or_else(name, |n| n.app.clone()),
             aumid: sender,
             title,
             body: lines.join("\n"),
             at: at.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600,
             face: face(&xml),
-            link: link(&xml),
+            link: link(&xml).or_else(|| phone.then(|| if leads.starts_with("ms-phone:") { leads } else { smooth_core::phone::NOTES.into() })),
         });
     }
     Some(out)

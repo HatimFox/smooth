@@ -44,6 +44,24 @@ fn main() {
                 println!("pins: {:#?}", apps::taskbar_pins());
                 println!("recent: {}", apps::recent(8).len());
             }
+            "phone" => {
+                let brief = |p: smooth_core::phone::Phone| {
+                    println!("{:?} connected={} battery={:?} {:?}", p.name, p.connected, p.battery, p.state);
+                    println!(" {:?}", p.features.iter().map(|f| (f.kind, &f.name)).collect::<Vec<_>>());
+                    println!(" {:?}", p.events.iter().map(|e| (&e.title, &e.when, e.picture.as_ref().map(Vec::len))).collect::<Vec<_>>());
+                };
+                brief(phone::look());
+                println!("looked for {:?}", t.elapsed());
+                phone::watch(std::sync::Arc::new(move |p| {
+                    println!("told after {:?}", t.elapsed());
+                    brief(p)
+                }));
+                if std::env::var("REFRESH").is_ok() {
+                    wait(3000);
+                    phone::refresh();
+                }
+                wait(std::env::var("WAIT").ok().and_then(|n| n.parse().ok()).unwrap_or(500));
+            }
             "icons" => {
                 for id in
                     apps::taskbar_pins().into_iter().map(|p| p.id).chain(apps::installed().into_iter().rev().take(std::env::var("ICONS").ok().and_then(|n| n.parse().ok()).unwrap_or(24)).map(|a| a.id))

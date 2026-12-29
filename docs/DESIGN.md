@@ -229,6 +229,16 @@ is shown instead.
 The same text can say where a click leads. An address that anybody can open is opened; what only the sender understands is not guessed at, and the app
 comes forward instead. A message never puts a window away, as a click on the icon does.
 
+## The phone
+
+Phone Link has no interface for other programs, but the panel it puts beside the Start menu of Windows is a file: its manifest names an adaptive
+card in its own folder, which Windows reads and draws. `core/phone.rs` reads the same card. Its words are in the language of Windows, so things
+are recognised by their shape and by the address they lead to, never by what they say. When the panel opens, Phone Link is asked to write the
+card again with the address its manifest gives for that. A card this does not understand is the same as none.
+
+Bluetooth fills in what the card leaves out, but only for a phone that is connected: Windows remembers the last battery level for ever.
+Both are waited for, not polled. Files go through the share window of Windows, the only public way to hand them to Phone Link.
+
 ## Uninstalling
 
 Windows has a list of apps and a list of uninstallers, and nothing that ties one to the other. `core/removal.rs` does, by the name without its

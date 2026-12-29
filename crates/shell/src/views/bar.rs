@@ -107,6 +107,7 @@ fn detail(st: &State, i: Island) -> String {
             what + &all.join(", ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
+        Island::Phone => super::phone::detail(st),
         _ => String::new(),
     }
 }
@@ -146,6 +147,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Phone => w("Phone"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
@@ -480,6 +482,26 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
             f.gap(5.0);
             f.text(&span(st.screen.total(day)), 13.0, 600, c.text);
+        }
+        Island::Phone => {
+            f.add(24.0, |ui, r| super::phone::mark(ui, r, 24.0));
+            f.gap(7.0);
+            match st.phone.battery {
+                Some(b) => f.sized(&percent(b as f32 / 100.0), "88%", 13.0, 600, c.text),
+                None if st.phone.name.is_empty() => f.text(tr("Phone"), 12.5, 400, c.dim),
+                None => f.text(&st.phone.name, 12.5, 400, if st.phone.connected { c.text } else { c.dim }),
+            }
+            let n = super::phone::notes(st).count();
+            if n > 0 {
+                let t = if n > 99 { "99+".to_string() } else { n.to_string() };
+                let w = (f.sh.measure(&t, 11.0, 600, None).0.ceil() + 11.0).max(18.0);
+                f.gap(8.0);
+                f.add(w, |ui, r| {
+                    let r = r.center(w, 18.0);
+                    ui.p.fill(r, 9.0, c.accent);
+                    ui.center(&t, r, 11.0, 600, c.on_accent);
+                });
+            }
         }
         Island::Wallpaper => {
             f.x = 5.0;

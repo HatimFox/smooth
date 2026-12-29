@@ -248,6 +248,7 @@ pub struct App {
     apps_at: Option<Instant>,
     /// How long to wait before each further look at them, the next one last.
     apps_again: Vec<u64>,
+    phone_watched: bool,
     /// About updates, from one run to the next.
     memory: Memory,
     /// The pins the order of the apps was made for.
@@ -372,6 +373,7 @@ impl App {
             reveal: false,
             apps_at: None,
             apps_again: vec![],
+            phone_watched: false,
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             lang_pending: None,
@@ -400,6 +402,7 @@ impl App {
         os::desktops::watch(a.link.post(Msg::Desktops));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         a.refresh_apps();
+        a.follow_phone();
         a.wallpaper();
         a.power();
         a.refresh_input_lang();
@@ -1102,6 +1105,8 @@ impl App {
             }
             Msg::Net(n) => {
                 if st.net != n {
+                    let connected_target = n.networks.iter().find(|w| w.connected).map(|w| if w.profile.is_empty() { w.ssid.as_str() } else { w.profile.as_str() });
+                    st.wifi_ui.on_network_change(connected_target);
                     st.net = n;
                     self.dirty |= topic::NET;
                 }
@@ -1208,6 +1213,12 @@ impl App {
             Msg::AppsChanged => {
                 self.apps_changed(1200);
             }
+            Msg::Phone(p, pictures) => {
+                st.phone = p;
+                st.phone_pictures = pictures.into_iter().map(|p| p.map(|p| Bitmap::new(p.w, p.h, p.bgra))).collect();
+                self.dirty |= topic::PHONE;
+            }
+            Msg::Parcel(h, parcel) => self.share(h, parcel),
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
                 st.apps.retain(|a| a.id != id);
@@ -2061,6 +2072,7 @@ impl App {
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
+            What::Widget(Island::Phone) if !self.st.phone.features.is_empty() || !self.st.phone.setup.is_empty() => os::phone::refresh(),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
@@ -2131,7 +2143,7 @@ impl App {
         }
     }
     pub fn forget_password(&mut self) {
-        self.st.wifi_ask = None;
+        self.st.wifi_ui.clear();
         self.st.drafts.remove(&Field::WifiPassword);
     }
     pub fn close_menu(&mut self) {
@@ -2543,6 +2555,9 @@ impl App {
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
         }
+        if was.bar.order != now.bar.order {
+            self.follow_phone();
+        }
         if (was.bar.order != now.bar.order || was.bar.disk != now.bar.disk) && now.bar.order.contains(&Island::Disk) {
             self.later(Tick::Stats, 0);
         }
@@ -2550,6 +2565,30 @@ impl App {
             self.after(Tick::Restyle, 0);
         }
         self.dirty = topic::ALL;
+    }
+
+    /// Starts following the phone once its island is on the bar.
+    fn follow_phone(&mut self) {
+        if !self.phone_watched && self.st.cfg.bar.order.contains(&Island::Phone) {
+            self.phone_watched = true;
+            jobs::phone(&self.link);
+        }
+    }
+
+    /// Opens the share window of Windows with the dropped files, or tells when they could not be read.
+    fn share(&mut self, h: isize, parcel: Option<os::share::Parcel>) {
+        if !self.screens.iter().any(|s| s.input == h) {
+            return;
+        }
+        let Some(parcel) = parcel else {
+            return self.say(tr("Phone"), tr("These files could not be sent"));
+        };
+        if !self.run.hands_off {
+            win::focus(h);
+        }
+        if os::share::show(h, tr("Send files"), parcel).is_err() {
+            self.say(tr("Phone"), tr("These files could not be sent"));
+        }
     }
 
     fn is_companion_music(t: &os::media::Track) -> bool {
