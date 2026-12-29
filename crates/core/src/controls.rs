@@ -130,10 +130,10 @@ mod tests {
 
     #[test]
     fn configured_name_takes_priority_over_system_username() {
-        assert_eq!(display_name("Hatim Taalaby", "hatim"), "Hatim Taalaby");
-        assert_eq!(display_name("  Hatim  ", "hatim"), "Hatim");
-        assert_eq!(display_name("   ", "hatim"), "hatim");
-        assert_eq!(display_name("", "Hatim Taalaby"), "Hatim Taalaby");
+        assert_eq!(display_name("Alex Taylor", "alex"), "Alex Taylor");
+        assert_eq!(display_name("  Alex  ", "alex"), "Alex");
+        assert_eq!(display_name("   ", "alex"), "alex");
+        assert_eq!(display_name("", "Alex Taylor"), "Alex Taylor");
     }
 
     #[test]

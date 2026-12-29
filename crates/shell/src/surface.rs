@@ -745,6 +745,13 @@ impl Page {
     pub fn reveal(&mut self, cx: &Cx, w: &What) -> Result<()> {
         match self.body.as_mut().and_then(|b| Some((b.out.ring?.0, b))) {
             Some((r, b)) => b.show(cx, w, r),
+            None if *w == What::Companion => {
+                if let Some(b) = self.body.as_mut() {
+                    let end = b.limit();
+                    b.go(cx, w, end, cx.motion.follow().map(|s| Spring::new(s.omega, 1.0)))?;
+                }
+                Ok(())
+            }
             None => Ok(()),
         }
     }

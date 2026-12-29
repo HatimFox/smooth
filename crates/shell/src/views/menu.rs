@@ -156,6 +156,26 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 })
                 .collect()
         }
+        Menu::Companion => vec![
+            i(g::BOLT, tr("Open chat"), Act::Open(What::Companion)),
+            i(g::SUN, tr("Say hi"), Act::CompanionPet),
+            None,
+            i(if st.cfg.companion.follow_mouse { g::CHECK } else { NONE }, tr("Follow the pointer"), Act::Set(std::rc::Rc::new(|c| c.companion.follow_mouse ^= true))),
+            i(if st.cfg.companion.stickers { g::CHECK } else { NONE }, tr("Floating stickers"), Act::Set(std::rc::Rc::new(|c| c.companion.stickers ^= true))),
+            i(if st.cfg.companion.reactions { g::CHECK } else { NONE }, tr("React to music and alerts"), Act::Set(std::rc::Rc::new(|c| c.companion.reactions ^= true))),
+            None,
+            i(g::SETTINGS, tr("AI settings"), Act::Open(What::Settings(Page::Ai))),
+            i(g::HIDE, tr("Hide from the bar"), Act::Set(std::rc::Rc::new(|c| c.bar.order.retain(|x| *x != smooth_core::config::Island::Companion)))),
+        ],
+        Menu::OllamaModel => {
+            let cur = smooth_core::ai_chat::effective_model(&st.cfg.companion);
+            let mut v: Vec<Option<Item>> = st.ollama_models.iter().map(|m| i(if *m == cur { g::CHECK } else { NONE }, m, Act::CompanionPickModel(m.clone()))).collect();
+            if !v.is_empty() {
+                v.push(None);
+            }
+            v.push(i(g::REFRESH, tr("Refresh"), Act::CompanionOllamaRefresh));
+            v
+        }
         Menu::Power => vec![
             i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
             i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep)),

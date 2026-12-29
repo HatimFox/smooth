@@ -57,6 +57,14 @@ choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
+choice!(
+    /// Colour theme of the taskbar companion's vector eyes.
+    CompanionStyle { Accent, Classic, Vivid }
+);
+choice!(
+    /// AI backend provider for the taskbar companion chat panel.
+    CompanionProvider { BuiltIn, Ollama, Gemini, OpenAi }
+);
 
 impl Size {
     pub fn factor(self) -> f32 {
@@ -100,6 +108,7 @@ pub enum Island {
     Disk,
     Network,
     Ai,
+    Companion,
     Github,
     ScreenTime,
     Wallpaper,
@@ -117,6 +126,7 @@ impl Island {
         Island::Disk,
         Island::Network,
         Island::Ai,
+        Island::Companion,
         Island::Github,
         Island::ScreenTime,
         Island::Wallpaper,
@@ -181,6 +191,9 @@ pub enum QuickShortcut {
     Calculator,
     Lock,
     Project,
+    Emoji,
+    PenMenu,
+    TouchKeyboard,
 }
 
 impl QuickShortcut {
@@ -206,6 +219,9 @@ impl QuickShortcut {
         QuickShortcut::Cast,
         QuickShortcut::Accessibility,
         QuickShortcut::Clipboard,
+        QuickShortcut::Emoji,
+        QuickShortcut::PenMenu,
+        QuickShortcut::TouchKeyboard,
         QuickShortcut::Desktops,
         QuickShortcut::Project,
         QuickShortcut::TaskManager,
@@ -227,6 +243,7 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub companion: CompanionCfg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -291,6 +308,10 @@ pub struct Bar {
     pub start_pins: Option<Vec<String>>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
+    /// Optional system-tray utility icons shown on the bar's status island.
+    pub emoji_icon: bool,
+    pub pen_icon: bool,
+    pub touch_keyboard_icon: bool,
     /// The four main tiles at the top of quick settings, left-to-right, top-to-bottom.
     pub quick_tiles: Vec<QuickTile>,
     /// The eight shortcut tiles below the sliders in quick settings, left-to-right, top-to-bottom.
@@ -422,6 +443,8 @@ pub struct SearchCfg {
 pub struct Alerts {
     pub do_not_disturb: bool,
     pub in_pill: bool,
+    /// Hide Windows' own native toast banners while Smooth displays notifications.
+    pub hide_windows_banners: bool,
     pub codes: bool,
     pub seconds: u32,
     pub agents: Agents,
@@ -463,6 +486,48 @@ pub struct Ai {
     pub accounts: BTreeMap<String, Seat>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompanionCfg {
+    /// Follow the mouse cursor with its eyes.
+    pub follow_mouse: bool,
+    /// Show floating reaction stickers above the companion island.
+    pub stickers: bool,
+    /// Automatically react to music, focus sessions, notifications, and idle time.
+    pub reactions: bool,
+    /// Colour palette for the companion's vector eyes.
+    pub style: CompanionStyle,
+    /// AI backend provider (local Ollama by default, or Gemini / OpenAI-compatible).
+    pub provider: CompanionProvider,
+    /// Model name; empty uses a sensible default for the selected provider.
+    pub model: String,
+    /// Base URL; empty uses the default endpoint for the selected provider.
+    pub endpoint: String,
+    /// API key for cloud providers (stored locally in config.toml; never needed for local Ollama).
+    pub api_key: String,
+    /// Optional custom system prompt for the companion assistant.
+    pub system_prompt: String,
+    /// Save non-error companion chat history locally in `chat.json` across restarts.
+    pub save_history: bool,
+}
+
+impl Default for CompanionCfg {
+    fn default() -> Self {
+        Self {
+            follow_mouse: true,
+            stickers: true,
+            reactions: true,
+            style: CompanionStyle::Accent,
+            provider: CompanionProvider::BuiltIn,
+            model: String::new(),
+            endpoint: String::new(),
+            api_key: String::new(),
+            system_prompt: String::new(),
+            save_history: true,
+        }
+    }
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
@@ -501,7 +566,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Status, Pill, Companion, Apps, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -517,6 +582,9 @@ impl Default for Bar {
             icons: BTreeMap::new(),
             start_pins: None,
             tray_pins: vec![],
+            emoji_icon: false,
+            pen_icon: false,
+            touch_keyboard_icon: false,
             quick_tiles: QuickTile::DEFAULT.to_vec(),
             quick_shortcuts: QuickShortcut::DEFAULT.to_vec(),
         }
@@ -539,7 +607,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { do_not_disturb: false, in_pill: true, hide_windows_banners: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
     }
 }
 impl Default for Games {
@@ -598,6 +666,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            companion: section(&t, "companion"),
         };
         c.repair();
         c
@@ -769,6 +838,14 @@ mod tests {
         assert_eq!(c.bar.quick_shortcut(6), QuickShortcut::CopyText);
         assert_eq!(c.bar.quick_shortcut(7), QuickShortcut::Record);
 
+        // Input-panel shortcuts (Emoji, Pen menu, Touch keyboard) and bar tray icon toggles round-trip cleanly.
+        c.bar.set_quick_shortcut(0, QuickShortcut::Emoji);
+        c.bar.set_quick_shortcut(1, QuickShortcut::PenMenu);
+        c.bar.set_quick_shortcut(2, QuickShortcut::TouchKeyboard);
+        c.bar.emoji_icon = true;
+        c.bar.pen_icon = true;
+        c.bar.touch_keyboard_icon = true;
+
         // Picking an already-placed shortcut swaps the two slots without duplicates.
         c.bar.set_quick_shortcut(3, QuickShortcut::CopyText);
         assert_eq!(c.bar.quick_shortcut(3), QuickShortcut::CopyText);
@@ -776,6 +853,7 @@ mod tests {
 
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert_eq!(saved.bar.quick_shortcuts, c.bar.quick_shortcuts);
+        assert!(saved.bar.emoji_icon && saved.bar.pen_icon && saved.bar.touch_keyboard_icon);
 
         // Duplicates, short lists, and excess items are repaired to eight unique shortcuts.
         let dup = Config::parse("[bar]\nquick_shortcuts = [\"copy-text\", \"copy-text\", \"record\"]\n");
@@ -789,5 +867,25 @@ mod tests {
 
         c.bar.reset_quick_shortcuts();
         assert_eq!(c.bar.quick_shortcuts, QuickShortcut::DEFAULT);
+    }
+
+    #[test]
+    fn companion_settings_round_trip_and_default_cleanly() {
+        let mut c = Config::default();
+        assert!(c.bar.order.contains(&Island::Companion), "companion should be enabled on the taskbar by default");
+        assert!(c.companion.follow_mouse && c.companion.stickers && c.companion.reactions);
+        assert_eq!(c.companion.style, CompanionStyle::Accent);
+        assert_eq!(c.companion.provider, CompanionProvider::BuiltIn);
+        c.companion.style = CompanionStyle::Vivid;
+        c.companion.provider = CompanionProvider::Gemini;
+        c.companion.model = "gemini-2.5-flash".into();
+        c.companion.endpoint = "https://generativelanguage.googleapis.com".into();
+        c.companion.api_key = "demo-key".into();
+        c.companion.system_prompt = "Reply briefly.".into();
+        c.companion.save_history = false;
+        c.companion.stickers = false;
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.companion, c.companion);
+        assert!(saved.bar.order.contains(&Island::Companion));
     }
 }

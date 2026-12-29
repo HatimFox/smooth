@@ -38,12 +38,16 @@ pub enum What {
     Desktops,
     Widget(Island),
     Weather,
+    /// The AI companion chat panel.
+    Companion,
     /// The windows of one app.
     Windows(String),
     /// One of them, taken from there by the pointer.
     Carried(isize),
     Menu(Menu),
     Tip(String),
+    /// A click-through reaction sticker floating above the companion island.
+    Sticker(smooth_core::companion::Sticker),
     Settings(Page),
     Welcome(u8),
 }
@@ -78,6 +82,10 @@ pub enum Menu {
     QuickTile(usize),
     /// Choose which shortcut sits in one of the eight bottom slots of Quick settings.
     QuickShortcut(usize),
+    /// Quick actions for the taskbar companion.
+    Companion,
+    /// Installed local Ollama models to choose from in Settings.
+    OllamaModel,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
@@ -126,6 +134,12 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    /// Message composer in the AI companion chat panel.
+    Companion,
+    CompanionModel,
+    CompanionEndpoint,
+    CompanionApiKey,
+    CompanionSystemPrompt,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,6 +197,14 @@ pub enum Act {
     EndProcess(u32),
     Window(isize),
     ShowDesktop,
+    CompanionPet,
+    CompanionQuick(smooth_core::ai_chat::QuickPrompt),
+    CompanionClear,
+    CompanionUndo,
+    CompanionOpenPage(smooth_core::agent::AgentPage),
+    CompanionAppChoice(smooth_core::agent::AppChoice),
+    CompanionOllamaRefresh,
+    CompanionPickModel(String),
     DesktopSwitch(usize),
     DesktopNew,
     DesktopClose(usize),
@@ -252,6 +274,9 @@ pub enum Act {
     ColorPicker,
     CopyText,
     RecordVideo,
+    OpenEmoji,
+    OpenPenMenu,
+    ToggleTouchKeyboard,
     NightLight,
     NextInputLanguage,
     SetInputLanguage(isize),
@@ -416,6 +441,15 @@ pub struct State {
     pub nearby_sharing: smooth_core::controls::NearbySharing,
     pub projection: Option<smooth_core::controls::Projection>,
     pub monitor_count: usize,
+    pub companion: smooth_core::companion::Companion,
+    pub chat: Vec<smooth_core::ai_chat::ChatMessage>,
+    pub chat_busy: bool,
+    pub chat_streaming: bool,
+    pub chat_turn: u64,
+    pub agent_undo: Option<Config>,
+    pub pending_app_choices: Vec<smooth_core::agent::AppChoice>,
+    pub agent_memory: smooth_core::agent::AgentMemory,
+    pub ollama_models: Vec<String>,
     pub in_use: os::privacy::InUse,
     pub input_lang: os::util::InputLang,
     pub input_langs: Vec<os::util::InputLang>,
@@ -518,6 +552,15 @@ impl State {
             nearby_sharing: Default::default(),
             projection: None,
             monitor_count: 1,
+            companion: Default::default(),
+            chat: vec![],
+            chat_busy: false,
+            chat_streaming: false,
+            chat_turn: 0,
+            agent_undo: None,
+            pending_app_choices: vec![],
+            agent_memory: Default::default(),
+            ollama_models: vec![],
             in_use: Default::default(),
             input_lang: Default::default(),
             input_langs: vec![],

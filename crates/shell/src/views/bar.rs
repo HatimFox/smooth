@@ -77,7 +77,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
         let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
-        s.alt = Act::Open(What::Menu(Menu::Bar));
+        s.alt = Act::Open(What::Menu(if i == Island::Companion { Menu::Companion } else { Menu::Bar }));
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
@@ -142,6 +142,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
+        Island::Companion => Some((super::settings::island_name(i).into(), Act::Toggle(What::Companion))),
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
@@ -295,6 +296,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
+        Island::Companion => return f.add(super::companion::W, super::companion::draw_island),
         Island::Status => {
             f.gap(6.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -325,6 +327,20 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 });
                 if let Some(s) = f.ui.as_mut().and_then(|ui| ui.out.spots.last_mut()) {
                     s.tip = Some(detail);
+                }
+            }
+            for (on, glyph, label, act) in [
+                (st.cfg.bar.emoji_icon, g::EMOJI, tr("Emoji and more"), Act::OpenEmoji),
+                (st.cfg.bar.pen_icon, g::PEN, tr("Pen menu"), Act::OpenPenMenu),
+                (st.cfg.bar.touch_keyboard_icon, g::KEYBOARD, tr("Touch keyboard"), Act::ToggleTouchKeyboard),
+            ] {
+                if on {
+                    chunk(f, label, String::new(), act, &mut |f| {
+                        f.icon(glyph, 15.0, c.text);
+                    });
+                    if let Some(s) = f.ui.as_mut().and_then(|ui| ui.out.spots.last_mut()) {
+                        s.tip = Some(label.into());
+                    }
                 }
             }
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));

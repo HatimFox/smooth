@@ -188,6 +188,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Disk => tr("Disks"),
         Island::Network => tr("Network"),
         Island::Ai => tr("AI limits"),
+        Island::Companion => tr("Companion"),
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
@@ -269,6 +270,20 @@ fn rows(l: &mut List, p: Page) {
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
             }
+            l.section(tr("Companion"));
+            l.pick(
+                tr("Eye style"),
+                "",
+                picks!(cfg.companion.style, companion.style; tr("Accent") => CompanionStyle::Accent, tr("Classic") => CompanionStyle::Classic, tr("Vivid") => CompanionStyle::Vivid),
+            );
+            l.toggle(tr("Follow the pointer"), tr("Glances toward the mouse while you work"), cfg.companion.follow_mouse, |c| c.companion.follow_mouse ^= true);
+            l.toggle(tr("Floating stickers"), tr("Shows small reactions above the companion"), cfg.companion.stickers, |c| c.companion.stickers ^= true);
+            l.toggle(tr("React to music and alerts"), "", cfg.companion.reactions, |c| c.companion.reactions ^= true);
+            l.button(tr("AI brain"), &super::companion::brain_summary(&cfg.companion), tr("Configure"), Act::Open(What::Settings(Page::Ai)));
+            l.section(tr("System tray icons"));
+            l.toggle(tr("Emoji and more"), tr("Show the Emoji panel icon on the bar"), cfg.bar.emoji_icon, |c| c.bar.emoji_icon ^= true);
+            l.toggle(tr("Pen menu"), tr("Show the Pen menu icon on the bar"), cfg.bar.pen_icon, |c| c.bar.pen_icon ^= true);
+            l.toggle(tr("Touch keyboard"), tr("Show the Touch keyboard icon on the bar"), cfg.bar.touch_keyboard_icon, |c| c.bar.touch_keyboard_icon ^= true);
             l.section(tr("Quick settings"));
             l.note(tr("Choose the four main tiles at the top of quick settings."));
             let widest = QuickTile::ALL.iter().map(|&t| l.ui.p.measure(super::quick::tile_name(t), 13.0, 600)).fold(0.0, f32::max);
@@ -334,6 +349,12 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Notifications"));
             l.toggle(tr("Do not disturb"), tr("New ones wait quietly in the home panel"), cfg.alerts.do_not_disturb, |c| c.alerts.do_not_disturb ^= true);
             l.toggle(tr("Show in the pill"), "", cfg.alerts.in_pill, |c| c.alerts.in_pill ^= true);
+            l.toggle(tr("Hide Windows banners"), tr("Hides the default Windows pop-ups while Smooth handles notifications"), cfg.alerts.hide_windows_banners, |c| {
+                c.alerts.hide_windows_banners ^= true
+            });
+            l.toggle(tr("Hide Windows banners"), tr("Hides the default Windows pop-ups while Smooth handles notifications"), cfg.alerts.hide_windows_banners, |c| {
+                c.alerts.hide_windows_banners ^= true
+            });
             l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; tr("4 s") => 4, tr("6 s") => 6, tr("10 s") => 10, tr("20 s") => 20));
             l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
             l.toggle(tr("Screenshots"), tr("They wait in the pill for a moment, to be dragged where you need them"), cfg.alerts.shots, |c| c.alerts.shots ^= true);
@@ -351,7 +372,9 @@ fn rows(l: &mut List, p: Page) {
             if st.notes_denied {
                 l.button(tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"), tr("Open settings"), Act::Url("ms-settings:privacy-notifications".into()));
             }
-            l.button(tr("Windows shows its own banners too"), tr("You can switch them off there"), tr("Open settings"), Act::Url("ms-settings:notifications".into()));
+            if !cfg.alerts.hide_windows_banners {
+                l.button(tr("Windows shows its own banners too"), tr("You can switch them off there"), tr("Open settings"), Act::Url("ms-settings:notifications".into()));
+            }
         }
         Page::Keys => {
             l.section(tr("Taken over from Windows"));
@@ -374,6 +397,7 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + B", tr("Apps in the background")),
                 ("Win + V", tr("What you copied")),
                 ("Win + Ctrl + V", tr("Sound")),
+                ("Win + C", tr("Companion chat")),
                 ("Alt + Tab", tr("Switch windows")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
                 ("Esc", tr("Close")),
@@ -388,6 +412,41 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
         }
         Page::Ai => {
+            l.section(tr("Companion"));
+            l.pick(
+                tr("AI provider"),
+                "",
+                picks!(
+                    cfg.companion.provider,
+                    companion.provider;
+                    tr("Built-in") => CompanionProvider::BuiltIn,
+                    "Ollama" => CompanionProvider::Ollama,
+                    "Gemini" => CompanionProvider::Gemini,
+                    "OpenAI" => CompanionProvider::OpenAi
+                ),
+            );
+            if cfg.companion.provider == CompanionProvider::BuiltIn {
+                l.note(tr("Works 100% offline with 0% idle CPU: answers Smooth questions and executes taskbar commands directly."));
+            } else {
+                l.note(tr("Ollama runs locally; Gemini and OpenAI-compatible services use your API key"));
+                l.field(tr("Model"), tr("Leave empty for the default model"), Field::CompanionModel, smooth_core::ai_chat::default_model(cfg.companion.provider));
+                if cfg.companion.provider == CompanionProvider::Ollama {
+                    if st.ollama_models.is_empty() {
+                        l.button(tr("Installed Ollama models"), tr("Start Ollama locally to detect installed models"), tr("Refresh"), Act::CompanionOllamaRefresh);
+                    } else {
+                        let cur = smooth_core::ai_chat::effective_model(&cfg.companion);
+                        let widest = st.ollama_models.iter().map(|m| l.ui.p.measure(m, 13.0, 600)).fold(0.0, f32::max);
+                        l.select(tr("Installed Ollama models"), tr("Choose from detected local models"), &cur, widest, Menu::OllamaModel);
+                    }
+                }
+                l.field(tr("Endpoint"), tr("Leave empty for the default address"), Field::CompanionEndpoint, smooth_core::ai_chat::default_endpoint(cfg.companion.provider));
+                if cfg.companion.provider != CompanionProvider::Ollama {
+                    l.field(tr("API key"), tr("Stored locally on this PC"), Field::CompanionApiKey, tr("Paste your API key"));
+                }
+                l.field(tr("Personality"), tr("Optional instructions for how the companion replies"), Field::CompanionSystemPrompt, tr("Concise desktop assistant"));
+            }
+            l.toggle(tr("Remember chat history"), tr("Keeps your companion chat on this PC across restarts"), cfg.companion.save_history, |c| c.companion.save_history ^= true);
+            l.button(tr("Companion chat"), tr("Ask questions or translate copied text"), tr("Open chat"), Act::Open(What::Companion));
             l.section(tr("Where the numbers come from"));
             match st.found.t3 {
                 Some(n) => {

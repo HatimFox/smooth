@@ -56,7 +56,7 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_language(util::system_look().language);
     match first {
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" | "--autostart" => run(first == "--try", first == "--autostart"),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
@@ -85,9 +85,17 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+fn run(trial: bool, autostart: bool) {
     let since = Instant::now();
     while !guard::alone() {
+        if autostart {
+            // Another instance is already running at sign-in (e.g. Windows restartable apps): leave it alone.
+            if win::there() || since.elapsed() > Duration::from_secs(2) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         // The other copy may be about to end. Then this one takes its place.
         match win::call(win::Call::Show) {
             Some(pid) if !guard::ended(pid, Duration::from_millis(1500)) => return,
@@ -95,9 +103,10 @@ fn run(trial: bool) {
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+    let _ = std::fs::create_dir_all(util::data_dir());
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("SMOOTH_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
-    let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
+    let how = app::Run { trial, autostart, hands_off: var("SMOOTH_TEST").is_some(), screens };
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
@@ -112,8 +121,12 @@ fn run(trial: bool) {
     match std::panic::catch_unwind(|| app::start(how)) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
+            let text = format!("{} {} (autostart={autostart})\nstartup error: {e}\n", smooth_core::APP, env!("CARGO_PKG_VERSION"));
+            let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
             taskbar::give_back(PATIENCE);
-            install::failed(&e);
+            if !autostart {
+                install::failed(&e);
+            }
             std::process::exit(1);
         }
         Err(_) => {

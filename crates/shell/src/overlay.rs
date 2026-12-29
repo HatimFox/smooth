@@ -156,6 +156,8 @@ pub struct Overlay {
     sheet: Option<Surface>,
     menu: Option<Surface>,
     tip: Option<Surface>,
+    /// Floating click-through reaction sticker above the companion island.
+    sticker: Option<Surface>,
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
     cargo: Option<Surface>,
     target: Option<[Frame; 2]>,
@@ -224,6 +226,7 @@ impl Overlay {
             sheet: None,
             menu: None,
             tip: None,
+            sticker: None,
             cargo: None,
             target: None,
             leaving: vec![],
@@ -273,7 +276,7 @@ impl Overlay {
         };
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.sticker, &mut self.cargo].into_iter().flatten()) {
             s.redo(&cx, &self.style)?;
         }
         self.target = None;
@@ -412,19 +415,31 @@ impl Overlay {
             match &p.what {
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
                 What::Menu(Menu::InputLanguage) => {
-                    let left = p.from.x - s.0 - 8.0;
-                    let x = if left >= 12.0 { left } else { p.from.x };
-                    let y = (p.from.y - s.1).clamp(12.0, (cx.ctx.h - s.1 - 12.0).max(12.0));
-                    rect(x.clamp(12.0, (cx.ctx.w - s.0 - 12.0).max(12.0)), y, s.0, s.1)
+                    let x = (p.from.x - s.0).clamp(12.0, (cx.ctx.w - s.0 - 12.0).max(12.0));
+                    let up = p.from.y - s.1;
+                    let y = if up >= 12.0 { up } else { (p.from.y + 36.0).min((cx.ctx.h - s.1 - 12.0).max(12.0)) };
+                    rect(x, y, s.0, s.1)
                 }
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
+                What::Sticker(_) => layout::above(st, cx.ctx, p.from, s, 8.0),
                 w if st.cfg.bar.floating_panels && panel_owner(w).is_some() => layout::popover(st, cx.ctx, p.from, s),
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             }
         };
-        let slots = [(&mut self.pop, floating(&panel, false), edge), (&mut self.sheet, floating(&panel, true), (0.5, 0.5)), (&mut self.menu, menu, (0.0, 0.0)), (&mut self.tip, tip, edge)];
+        let sticker = if self.side == Side::Here && panel.is_none() && menu.is_none() && tip.is_none() && st.cfg.companion.stickers {
+            st.companion.sticker.and_then(|s| self.bar.iter().find(|b| b.0 == Island::Companion).map(|b| Panel { what: What::Sticker(s), monitor: self.m.id, from: b.1.rect }))
+        } else {
+            None
+        };
+        let slots = [
+            (&mut self.pop, floating(&panel, false), edge),
+            (&mut self.sheet, floating(&panel, true), (0.5, 0.5)),
+            (&mut self.menu, menu, (0.0, 0.0)),
+            (&mut self.tip, tip, edge),
+            (&mut self.sticker, sticker, edge),
+        ];
         for (slot, want, anchor) in slots {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
@@ -888,7 +903,7 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.sticker, &mut self.cargo].into_iter().flatten()) {
             soon(s.tick(now));
         }
         self.leaving.retain_mut(|(s, c)| {

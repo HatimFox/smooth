@@ -34,7 +34,7 @@ pub struct TextStyle {
     pub wrap: bool,
 }
 
-type Key = (u32, u16, Align, bool, bool);
+type Key = (u32, u16, Align, bool, bool, bool);
 
 /// Fonts; the same for every device.
 pub struct Shared {
@@ -100,7 +100,10 @@ impl Shared {
         }
     }
     fn format(&self, size: f32, weight: u16, align: Align, wrap: bool, icon: bool) -> Result<IDWriteTextFormat> {
-        let key = ((size * 100.0) as u32, weight, align, wrap, icon);
+        self.format_dir(size, weight, align, wrap, icon, false)
+    }
+    fn format_dir(&self, size: f32, weight: u16, align: Align, wrap: bool, icon: bool, rtl: bool) -> Result<IDWriteTextFormat> {
+        let key = ((size * 100.0) as u32, weight, align, wrap, icon, rtl);
         if let Some(f) = self.formats.borrow().get(&key) {
             return Ok(f.clone());
         }
@@ -114,6 +117,9 @@ impl Shared {
                 fam.0.clone()
             };
             let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &*self.locale.borrow())?;
+            if rtl {
+                f.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+            }
             f.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -268,6 +274,22 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
         }
     }
+    pub fn ellipse(&self, x: f32, y: f32, rx: f32, ry: f32, col: Color) {
+        if col.a <= 0.0 || rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: rx, radiusY: ry }, &b) }
+        }
+    }
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, col: Color) {
+        if col.a <= 0.0 || width <= 0.0 {
+            return;
+        }
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.DrawLine(v2(x0, y0), v2(x1, y1), &b, width, &self.gfx.shared.round) }
+        }
+    }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
         unsafe {
             let g = self.gfx.factory.CreatePathGeometry().ok()?;
@@ -351,6 +373,13 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
+        self.text_dir(s, a, t, false);
+    }
+    /// Right-to-left text (Arabic / Hebrew) with proper RTL reading direction and punctuation placement.
+    pub fn text_rtl(&self, s: &str, a: Rect, t: TextStyle) {
+        self.text_dir(s, a, t, true);
+    }
+    fn text_dir(&self, s: &str, a: Rect, t: TextStyle, rtl: bool) {
         if let Some(cut) = self.gfx.shared.cut.borrow_mut().as_mut() {
             let (w, h) = self.gfx.shared.measure(s, t.size, t.weight, t.wrap.then_some(a.w));
             if a.w > 0.0 && if t.wrap { h > a.h + 0.5 } else { w > a.w + 0.5 } {
@@ -363,7 +392,7 @@ impl<'a> Painter<'a> {
         let Some(b) = self.brush(t.color) else { return };
         unsafe {
             let sh = &self.gfx.shared;
-            let Ok(f) = sh.format(t.size, t.weight, t.align, t.wrap, false) else { return };
+            let Ok(f) = sh.format_dir(t.size, t.weight, t.align, t.wrap, false, rtl) else { return };
             let utf: Vec<u16> = s.encode_utf16().collect();
             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
@@ -447,6 +476,25 @@ impl<'a> Painter<'a> {
         let mut p = Painter::new(self.dc, self.gfx, base, self.scale, (r.w, r.h));
         // Things may stick out of `r`, so only the outer limits count.
         p.seen = self.seen.offset(-r.x, -r.y);
+        draw(&mut p);
+        drop(p);
+        unsafe { self.dc.SetTransform(&self.base) }
+    }
+    /// Draw rotated clockwise by `angle_deg` degrees around `(cx, cy)`.
+    pub fn rotated(&mut self, cx: f32, cy: f32, angle_deg: f32, draw: impl FnOnce(&mut Painter)) {
+        let (s, c) = angle_deg.to_radians().sin_cos();
+        let rot = Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: cx - cx * c + cy * s, M32: cy - cx * s - cy * c };
+        let b = self.base;
+        let m = Matrix3x2 {
+            M11: rot.M11 * b.M11 + rot.M12 * b.M21,
+            M12: rot.M11 * b.M12 + rot.M12 * b.M22,
+            M21: rot.M21 * b.M11 + rot.M22 * b.M21,
+            M22: rot.M21 * b.M12 + rot.M22 * b.M22,
+            M31: rot.M31 * b.M11 + rot.M32 * b.M21 + b.M31,
+            M32: rot.M31 * b.M12 + rot.M32 * b.M22 + b.M32,
+        };
+        let mut p = Painter::new(self.dc, self.gfx, m, self.scale, self.size);
+        p.seen = rect(-1e4, -1e4, 2e4, 2e4);
         draw(&mut p);
         drop(p);
         unsafe { self.dc.SetTransform(&self.base) }

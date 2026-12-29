@@ -443,6 +443,17 @@ pub fn cursor() -> (i32, i32) {
     }
     (p.x, p.y)
 }
+/// Milliseconds since the last keyboard or mouse input anywhere in Windows.
+pub fn idle_ms() -> u64 {
+    unsafe {
+        let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        if GetLastInputInfo(&mut info).as_bool() {
+            windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime) as u64
+        } else {
+            0
+        }
+    }
+}
 /// Whether a key was pressed since this was last asked, whoever has the keyboard.
 pub fn pressed(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) != 0 }
@@ -652,6 +663,77 @@ pub mod session {
         let _ = allow();
         unsafe {
             let _ = ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED);
+        }
+    }
+}
+
+#[interface("37c994e7-432b-4834-a2f7-dce1f13b834b")]
+unsafe trait ITipInvocation: IUnknown {
+    fn toggle(&self, hwnd: HWND) -> HRESULT;
+}
+
+const UI_HOST_NO_LAUNCH: GUID = GUID::from_u128(0x4ce576fa_83dc_4f88_951c_9d0782b4e376);
+
+/// Checks whether Windows 11's Touch Keyboard is currently visible on screen.
+fn touch_keyboard_visible() -> bool {
+    unsafe {
+        if let Ok(pane) = CoCreateInstance::<_, IFrameworkInputPane>(&FrameworkInputPane, None, CLSCTX_INPROC_SERVER) {
+            if let Ok(r) = pane.Location() {
+                if r.right > r.left && r.bottom > r.top {
+                    return true;
+                }
+            }
+        }
+        if let Ok(h) = FindWindowW(w!("IPTip_Main_Window"), None) {
+            if IsWindowVisible(h).as_bool() {
+                let mut cloaked = 0u32;
+                let ok = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_CLOAKED, &mut cloaked as *mut _ as _, size_of::<u32>() as u32).is_ok();
+                if !ok || cloaked == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Toggles Windows 11's native Touch Keyboard (`ITipInvocation::Toggle`), launching `TabTip.exe`
+/// via `ShellExecuteW` (required for its `uiAccess="true"` manifest) when not yet running.
+pub fn toggle_touch_keyboard() {
+    let toggle = || -> bool {
+        unsafe { CoCreateInstance::<_, ITipInvocation>(&UI_HOST_NO_LAUNCH, None, CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER).and_then(|tip| tip.toggle(GetDesktopWindow()).ok()).is_ok() }
+    };
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let mut done = toggle();
+        if !done {
+            let tabtip = std::env::var_os("CommonProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Common Files")).join(r"microsoft shared\ink\TabTip.exe");
+            // `TabTip.exe` carries `uiAccess="true"`, so `CreateProcess` fails with ERROR_ELEVATION_REQUIRED;
+            // `ShellExecuteW` (`open`) delegates cleanly to Windows without a UAC prompt.
+            if tabtip.is_file() && open(&tabtip.to_string_lossy()) {
+                for _ in 0..6 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if touch_keyboard_visible() {
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    for _ in 0..10 {
+                        if toggle() {
+                            done = true;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                    }
+                }
+            }
+            if !done {
+                open("osk.exe");
+            }
+        }
+        if init {
+            CoUninitialize();
         }
     }
 }

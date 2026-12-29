@@ -60,6 +60,8 @@ pub mod g {
     pub const HEADPHONES: char = '\u{E7F6}';
     pub const SPEAKER: char = '\u{E7F5}';
     pub const KEYBOARD: char = '\u{E765}';
+    pub const EMOJI: char = '\u{E76E}';
+    pub const PEN: char = '\u{EDC6}';
     pub const PERSON: char = '\u{E77B}';
     pub const BRUSH: char = '\u{E771}';
     pub const APPS: char = '\u{E71D}';
@@ -227,6 +229,12 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.p.text(s, rect(r.x, r.y, r.w, h.min(r.h) + 1.0), TextStyle { size, weight: 400, align: Align::Left, color, wrap: true });
         h
     }
+    /// Wrapped right-to-left text (Arabic / Hebrew), aligned to the leading (right) edge.
+    pub fn para_rtl(&self, s: &str, r: Rect, size: f32, color: Color) -> f32 {
+        let h = self.p.shared().measure(s, size, 400, Some(r.w)).1;
+        self.p.text_rtl(s, rect(r.x, r.y, r.w, h.min(r.h) + 1.0), TextStyle { size, weight: 400, align: Align::Left, color, wrap: true });
+        h
+    }
     pub fn card(&self, r: Rect) {
         self.p.fill(r, 16.0, self.c.card);
     }
@@ -337,7 +345,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
-        let secret = f == Field::WifiPassword;
+        let secret = matches!(f, Field::WifiPassword | Field::CompanionApiKey);
         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
         let shown = mask(if on { t.display_text() } else { t.text.clone() });
         if shown.is_empty() {

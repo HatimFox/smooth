@@ -1,6 +1,7 @@
 //! What each piece of glass shows. Views only read the state; clicking returns an `Act`.
 pub mod bar;
 pub mod clips;
+pub mod companion;
 pub mod home;
 pub mod menu;
 pub mod quick;
@@ -44,6 +45,7 @@ pub mod topic {
     pub const PLAYERS: u32 = 1 << 24;
     pub const INPUT_LANG: u32 = 1 << 25;
     pub const DESKTOPS: u32 = 1 << 26;
+    pub const COMPANION: u32 = 1 << 27;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -60,6 +62,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Quick(_) => tr("Quick settings").into(),
         What::Desktops => tr("Desktops").into(),
         What::Weather => tr("Weather").into(),
+        What::Companion => tr("Companion").into(),
         What::Windows(id) => st.app_name(id),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
@@ -68,6 +71,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
+        What::Sticker(_) => tr("Companion").into(),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
 }
@@ -84,6 +88,7 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
         What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
+        What::Island(I::Companion) | What::Sticker(_) => COMPANION,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
@@ -98,6 +103,7 @@ pub fn topics(w: &What) -> u32 {
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | INPUT_LANG,
         What::Desktops => DESKTOPS | WALL | APPS | ICONS | VIEW,
         What::Weather => WEATHER,
+        What::Companion => COMPANION | EDIT | VIEW,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
         What::Carried(_) => APPS | ICONS,
         What::Menu(_) => VIEW | INPUT_LANG | NET,
@@ -171,9 +177,11 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Desktops => widgets::size(st, ctx, w),
+        What::Companion => companion::panel_size(ctx),
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
+        What::Sticker(s) => companion::sticker_size(st, sh, *s),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
     }
@@ -196,7 +204,8 @@ pub fn radius(w: &What, h: f32) -> f32 {
         What::Carried(_) | What::Windows(_) => 15.0,
         What::Desktops => 16.0,
         What::Tip(_) => 11.0,
-        What::Widget(_) | What::Weather => 24.0,
+        What::Sticker(_) => 13.0,
+        What::Widget(_) | What::Weather | What::Companion => 24.0,
         _ => 28.0,
     }
 }
@@ -213,6 +222,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Switcher => switcher::draw(ui),
         What::Quick(q) => quick::draw(ui, *q),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) | What::Desktops => widgets::draw(ui, w),
+        What::Companion => companion::draw_panel(ui),
         What::Menu(m) => menu::draw(ui, m),
         What::Tip(t) => {
             let mut a = ui.p.area();
@@ -222,6 +232,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             }
             ui.center(t, a.inset(6.0, 0.0), 12.5, 400, ui.c.text)
         }
+        What::Sticker(s) => companion::draw_sticker(ui, *s),
         What::Settings(p) => settings::draw(ui, *p),
         What::Welcome(n) => welcome::draw(ui, *n),
     }
@@ -237,6 +248,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
+        What::Companion => companion::body_panel(ui),
         _ => {}
     }
 }

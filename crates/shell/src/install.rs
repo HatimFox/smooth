@@ -22,6 +22,8 @@ type Done = windows::core::Result<()>;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const APPROVED_ON: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const AUTOSTART_ARG: &str = "--autostart";
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
 
 fn exe() -> PathBuf {
@@ -31,17 +33,75 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
+/// Strips Windows' verbatim prefix (`\\?\`) so Explorer's `Run` command parser always accepts it.
+fn clean_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+/// Formats the `HKCU\...\Run` entry for `exe`.
+fn run_command(exe: &Path) -> String {
+    format!("\"{}\" {AUTOSTART_ARG}", clean_path(exe))
+}
+
+/// Extracts the executable path from a `HKCU\...\Run` value (quoted or unquoted, with or without flags).
+fn run_target(cmd: &str) -> Option<&str> {
+    let s = cmd.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let path = rest[..end].trim();
+        (!path.is_empty()).then_some(path)
+    } else {
+        let path = s.split_whitespace().next()?;
+        (!path.is_empty()).then_some(path)
+    }
+}
+
+/// Whether a `StartupApproved\Run` binary value allows startup (absent or even status byte like `0x02`/`0x06`).
+fn approved_enabled(bytes: Option<&[u8]>) -> bool {
+    !bytes.is_some_and(|b| b.first().is_some_and(|first| first & 1 != 0))
+}
+
 pub fn autostart() -> bool {
-    let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+    if !approved_enabled(util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).as_deref()) {
+        return false;
+    }
+    util::reg_text(HKEY_CURRENT_USER, RUN, APP).as_deref().and_then(run_target).is_some_and(|p| Path::new(p).is_file())
 }
 pub fn set_autostart(on: bool) -> Done {
-    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+        let cmd = run_command(&exe());
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cmd)?;
+        let _ = util::reg_set_bytes(HKEY_CURRENT_USER, APPROVED, APP, &APPROVED_ON);
+        Ok(())
     } else {
+        util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
         Ok(())
+    }
+}
+
+/// Heals a stale `Run` entry (e.g. after moving `smooth.exe`) and upgrades legacy entries pointing
+/// to this copy so Windows launches it with `--autostart` and explicit `StartupApproved` approval.
+pub fn sync_autostart() {
+    let approved = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP);
+    if !approved_enabled(approved.as_deref()) {
+        return;
+    }
+    let Some(raw) = util::reg_text(HKEY_CURRENT_USER, RUN, APP) else { return };
+    let cur = exe();
+    if !cur.is_file() {
+        return;
+    }
+    let desired = run_command(&cur);
+    let target = run_target(&raw);
+    let missing = target.is_none_or(|p| !Path::new(p).is_file());
+    let same_exe = target.is_some_and(|p| p.eq_ignore_ascii_case(&clean_path(&cur)));
+    if missing || (same_exe && raw != desired) {
+        let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &desired);
+        let _ = util::reg_set_bytes(HKEY_CURRENT_USER, APPROVED, APP, &APPROVED_ON);
+    } else if same_exe && approved.is_none() {
+        let _ = util::reg_set_bytes(HKEY_CURRENT_USER, APPROVED, APP, &APPROVED_ON);
     }
 }
 
@@ -96,7 +156,10 @@ pub fn install() -> Done {
     if from != to {
         // From now on Windows starts the installed copy, not the downloaded one.
         if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
+            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &run_command(&to))?;
+            if approved_enabled(util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).as_deref()) {
+                let _ = util::reg_set_bytes(HKEY_CURRENT_USER, APPROVED, APP, &APPROVED_ON);
+            }
         }
         Command::new(&to).spawn().map_err(wrong)?;
     }
@@ -297,7 +360,7 @@ pub fn claude_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::copy;
+    use super::{approved_enabled, clean_path, copy, run_command, run_target, APPROVED_ON};
     use std::path::Path;
 
     #[test]
@@ -313,5 +376,22 @@ mod tests {
         ] {
             assert_eq!(copy(own), None, "{own}");
         }
+    }
+
+    #[test]
+    fn parses_formats_and_validates_windows_run_entries() {
+        assert_eq!(clean_path(Path::new(r"\\?\C:\Users\Alice\smooth.exe")), r"C:\Users\Alice\smooth.exe");
+        assert_eq!(run_command(Path::new(r"\\?\C:\My Apps\smooth.exe")), "\"C:\\My Apps\\smooth.exe\" --autostart");
+        assert_eq!(run_target("\"C:\\My Apps\\smooth.exe\" --autostart"), Some(r"C:\My Apps\smooth.exe"));
+        assert_eq!(run_target("\"C:\\Users\\Alice\\Documents\\smooth.exe\""), Some(r"C:\Users\Alice\Documents\smooth.exe"));
+        assert_eq!(run_target(r"C:\Tools\smooth.exe --autostart"), Some(r"C:\Tools\smooth.exe"));
+        assert_eq!(run_target("   "), None);
+        assert_eq!(run_target("\"\""), None);
+
+        assert!(approved_enabled(None));
+        assert!(approved_enabled(Some(&APPROVED_ON)));
+        assert!(approved_enabled(Some(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert!(!approved_enabled(Some(&[0x03, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])));
+        assert!(!approved_enabled(Some(&[0x01, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])));
     }
 }

@@ -124,6 +124,7 @@ impl App {
         match &self.grab {
             Grab::None => {
                 self.point(n, Some((x, y)));
+                self.companion_look_at(n, x, y);
                 self.point_clip();
             }
             Grab::Press { slot, place, x: px, y: py, take: Some(id), button: Button::Left, .. } => {
@@ -152,10 +153,14 @@ impl App {
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
+                        self.cancel(Tick::CompanionHold);
                         self.hide_tip();
                         self.squeeze(n, Slot::Bar(i), false);
                         self.feel(n, Slot::Bar(i), place, None);
                         self.grab = Grab::Island(i);
+                        if i == Island::Companion {
+                            self.companion_drag_start(x);
+                        }
                         self.drag_island(n, i, x);
                     }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
@@ -403,6 +408,9 @@ impl App {
                 if button == Button::Left && matches!(slot, Slot::Bar(_)) {
                     self.squeeze(n, slot, true);
                 }
+                if button == Button::Left && slot == Slot::Bar(Island::Companion) && self.shown.panel.is_none() {
+                    self.later(Tick::CompanionHold, 220);
+                }
                 self.feel(n, slot, place, Some((x, y)));
                 Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
@@ -433,6 +441,7 @@ impl App {
     }
 
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
+        self.cancel(Tick::CompanionHold);
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             self.moved(h, sx, sy);
@@ -476,6 +485,7 @@ impl App {
                         Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
                         Act::App(id) => self.act(Act::NewWindow(id), at),
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
+                        Act::Toggle(What::Companion) => self.act(Act::CompanionPet, at),
                         _ => {}
                     },
                 }
@@ -486,8 +496,11 @@ impl App {
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
-            Grab::Island(..) => {
+            Grab::Island(i) => {
                 self.shown.held = None;
+                if i == Island::Companion {
+                    self.companion_drag_end();
+                }
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
@@ -500,6 +513,7 @@ impl App {
     }
     /// The button was released where we could not see it.
     pub fn let_go(&mut self) {
+        self.cancel(Tick::CompanionHold);
         match std::mem::replace(&mut self.grab, Grab::None) {
             Grab::None => {}
             Grab::Press { win, slot, place, .. } => {
@@ -514,8 +528,11 @@ impl App {
                     self.drop_app(n, &id);
                 }
             }
-            Grab::Island(..) => {
+            Grab::Island(i) => {
                 self.shown.held = None;
+                if i == Island::Companion {
+                    self.companion_drag_end();
+                }
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => {
@@ -610,8 +627,26 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
+    /// Long-pressing the companion island picks it up immediately for smooth bar dragging.
+    pub fn companion_hold(&mut self) {
+        let Grab::Press { win, slot: Slot::Bar(Island::Companion), place, button: Button::Left, .. } = self.grab else { return };
+        if self.shown.panel.is_some() {
+            return;
+        }
+        let Some(n) = self.index(win) else { return };
+        let (x, _) = self.screens[n].desktop_point(self.last.0, self.last.1);
+        self.hide_tip();
+        self.squeeze(n, Slot::Bar(Island::Companion), false);
+        self.feel(n, Slot::Bar(Island::Companion), place, None);
+        self.grab = Grab::Island(Island::Companion);
+        self.companion_drag_start(x);
+        self.drag_island(n, Island::Companion, x);
+    }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
         self.shown.held = Some((i, x));
+        if i == Island::Companion {
+            self.companion_drag_move(x);
+        }
         self.dirty |= topic::VIEW;
         // The first island to the right of the pointer comes after it.
         let next = self.screens[n].bar.iter().filter(|b| b.0 != i && b.1.rect.cx() > x).min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
@@ -706,6 +741,7 @@ impl App {
         match self.panel()? {
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
+            What::Companion => Some(Field::Companion),
             _ => None,
         }
     }
@@ -743,7 +779,7 @@ impl App {
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
         let sh = self.gfx.shared.clone();
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
-        let shown = if f == Field::WifiPassword { "•".repeat(t.len()) } else { t.text.clone() };
+        let shown = if matches!(f, Field::WifiPassword | Field::CompanionApiKey) { "•".repeat(t.len()) } else { t.text.clone() };
         t.place(sh.char_at(&shown, size, 400, x - left), select);
         self.dirty |= topic::EDIT;
     }
@@ -762,8 +798,8 @@ impl App {
             VK_A if ctrl => t.select_all(),
             VK_C | VK_X | VK_INSERT if ctrl => {
                 let s = t.selected();
-                // A password is never copied out.
-                if !s.is_empty() && f != Field::WifiPassword {
+                // A password or API key is never copied out.
+                if !s.is_empty() && !matches!(f, Field::WifiPassword | Field::CompanionApiKey) {
                     clipboard::write(host, &clipboard::Clip::Text(s));
                     if k == VK_X {
                         t.insert("");
@@ -1103,6 +1139,13 @@ impl App {
             Key::Win => toggle(self, What::Start, true),
             Key::Search => toggle(self, What::Start, false),
             Key::Clips => toggle(self, What::Clips, false),
+            Key::Companion => {
+                if self.panel() == Some(&What::Companion) && !self.soft {
+                    self.close(true);
+                } else {
+                    self.open(What::Companion, Some(self.st.main), None);
+                }
+            }
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => {

@@ -73,6 +73,19 @@ pub enum Msg {
     Picked(Option<(Color, i32, i32, bool)>),
     /// Recognized text from a screen region; `None` if cancelled, empty if no text was found.
     OcrText(Option<String>),
+    /// Incremental streamed text delta for the AI Companion.
+    AiChunk(u64, String),
+    /// AI Companion stream finished (`Ok(())` or friendly error message).
+    AiDone(u64, std::result::Result<(), String>),
+    /// Local models reported by Ollama's `/api/tags`.
+    OllamaModels(Vec<String>),
+    /// One-shot on-demand live resource reading requested by the offline Companion agent.
+    AgentStats {
+        prompt: String,
+        stats: os::stats::Stats,
+        top_cpu: Vec<os::stats::Process>,
+        top_mem: Vec<os::stats::Process>,
+    },
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -227,6 +240,22 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
         }
     });
     tx
+}
+
+/// One-shot on-demand resource reading (CPU, RAM, Disks, Network, Top processes) for the Companion agent.
+/// Runs only when the user explicitly asks about PC resources so idle CPU stays at 0%.
+pub fn agent_stats(link: &Link, prompt: String) {
+    let link = link.clone();
+    thread("agent-stats", move || {
+        let mut s = os::stats::Sampler::default();
+        let _ = s.sample(true, false);
+        let _ = s.top(1, false);
+        std::thread::sleep(Duration::from_millis(280));
+        let stats = s.sample(true, true);
+        let top_cpu = s.top(6, false);
+        let top_mem = s.top(6, true);
+        link.send(Msg::AgentStats { prompt, stats, top_cpu, top_mem });
+    });
 }
 
 static APPS: AtomicU64 = AtomicU64::new(0);
@@ -539,5 +568,104 @@ pub fn choose_icon(link: &Link, id: String) {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
         }
+    });
+}
+
+static AI_TURN: AtomicU64 = AtomicU64::new(0);
+
+/// Streams a chat request to Ollama, Gemini, or an OpenAI-compatible endpoint off the UI thread.
+/// Emits `Msg::AiChunk` deltas live as tokens arrive and finishes with `Msg::AiDone`.
+pub fn ai_ask(link: &Link, cfg: smooth_core::config::CompanionCfg, req: smooth_core::ai_chat::HttpRequest) -> u64 {
+    let link = link.clone();
+    let turn = AI_TURN.fetch_add(1, SeqCst) + 1;
+    let provider = smooth_core::ai_chat::effective_wire_provider(&cfg);
+    let is_local = smooth_core::ai_chat::is_local_url(&req.url);
+    thread("ai-chat", move || {
+        let mut lines = smooth_core::ai_chat::LineStream::default();
+        let mut fallback = Vec::new();
+        let mut got_text = false;
+        let mut stream_err: Option<String> = None;
+        let process_line = |line: &str, got_text: &mut bool, stream_err: &mut Option<String>| -> bool {
+            match smooth_core::ai_chat::parse_stream_line(provider, line) {
+                Ok(Some(delta)) => {
+                    *got_text = true;
+                    link.send(Msg::AiChunk(turn, delta));
+                    true
+                }
+                Ok(None) => true,
+                Err(err) => {
+                    *stream_err = Some(err);
+                    false
+                }
+            }
+        };
+        let done = match os::web::post_json_stream(&req.url, &req.headers, &req.body, req.allow_http_local, |chunk| {
+            if AI_TURN.load(SeqCst) != turn {
+                return false;
+            }
+            if !got_text && fallback.len() < 131_072 {
+                fallback.extend_from_slice(chunk);
+            }
+            for line in lines.push(chunk) {
+                if !process_line(&line, &mut got_text, &mut stream_err) {
+                    return false;
+                }
+            }
+            if got_text && !fallback.is_empty() {
+                fallback.clear();
+            }
+            true
+        }) {
+            Ok(Ok(())) => {
+                if let Some(last) = lines.finish() {
+                    let _ = process_line(&last, &mut got_text, &mut stream_err);
+                }
+                if let Some(err) = stream_err {
+                    Err(err)
+                } else if got_text {
+                    Ok(())
+                } else if !fallback.is_empty() {
+                    // Fallback for OpenAI-compatible servers that return multi-line non-streaming JSON.
+                    let raw = String::from_utf8_lossy(&fallback);
+                    match smooth_core::ai_chat::parse_response(provider, &raw) {
+                        Ok(reply) => {
+                            link.send(Msg::AiChunk(turn, reply));
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err(tr("The AI returned an empty answer").into())
+                }
+            }
+            Ok(Err((code, body))) => {
+                let detail = smooth_core::ai_chat::extract_error(&body).unwrap_or_else(|| format!("HTTP {code}"));
+                Err(detail)
+            }
+            Err(_) if is_local => Err(tr("Could not connect to the local AI server. Make sure Ollama is running.").into()),
+            Err(e) => Err(e.message()),
+        };
+        if AI_TURN.load(SeqCst) == turn {
+            link.send(Msg::AiDone(turn, done));
+        }
+    });
+    turn
+}
+
+/// Cancels interest in any currently in-flight AI reply (for example when clearing chat).
+pub fn ai_cancel() {
+    AI_TURN.fetch_add(1, SeqCst);
+}
+
+/// Queries local Ollama `/api/tags` on demand so Settings can offer installed models with one click.
+pub fn ollama_models(link: &Link, cfg: &smooth_core::config::CompanionCfg) {
+    let url = smooth_core::ai_chat::ollama_tags_url(cfg);
+    if !smooth_core::ai_chat::is_local_url(&url) {
+        return;
+    }
+    let link = link.clone();
+    thread("ollama-models", move || {
+        let models = os::web::get_local(&url).map(|j| smooth_core::ai_chat::parse_ollama_tags(&j)).unwrap_or_default();
+        link.send(Msg::OllamaModels(models));
     });
 }

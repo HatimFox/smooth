@@ -502,6 +502,7 @@ pub fn listed_game(exe: &str) -> bool {
 
 /// What Explorer puts its own surfaces in: the bubbles for volume and brightness, but also Alt+Tab and Task View.
 const ISLAND: &str = "XamlExplorerHostIslandWindow";
+const CORE_WINDOW: &str = "Windows.UI.Core.CoreWindow";
 /// Small enough for a bubble. The others cover the screen, or most of it.
 fn bubble_size(r: RECT, screen: RECT) -> bool {
     let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
@@ -525,6 +526,54 @@ pub fn hide_bubble(h: isize) {
         }
     }
 }
+
+/// Pure classifier for Windows 10/11 native toast notification banners hosted by `ShellExperienceHost.exe`.
+/// Excludes full-height Notification Center, interactive Quick Settings / Action Center flyouts, Start, Search,
+/// and ordinary apps — and matches both LTR (right-edge) and RTL (left-edge) banners, including the initial 0-height
+/// show frame before Windows expands the toast.
+fn is_toast_banner_window(cls: &str, exe: &str, title: &str, topmost: bool, foreground: bool, r: RECT, screen: RECT) -> bool {
+    if cls != CORE_WINDOW || !topmost || foreground {
+        return false;
+    }
+    if !exe.to_ascii_lowercase().ends_with("\\shellexperiencehost.exe") {
+        return false;
+    }
+    let low_title = title.trim().to_ascii_lowercase();
+    if matches!(low_title.as_str(), "desktopwindowxamlsource" | "quick settings" | "control center" | "notification center" | "action center" | "network connections" | "jump list") {
+        return false;
+    }
+    let (sw, sh) = (screen.right - screen.left, screen.bottom - screen.top);
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if sw <= 0 || sh <= 0 || w < 200 || w * 2 >= sw || h < 0 || h * 100 > sh * 55 {
+        return false;
+    }
+    let near_right = (screen.right - r.right).abs() <= 64;
+    let near_left = (r.left - screen.left).abs() <= 64;
+    near_right || near_left
+}
+
+fn is_toast_banner(h: HWND) -> bool {
+    unsafe {
+        if class(h) != CORE_WINDOW || GetForegroundWindow() == h {
+            return false;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+        if !ex.contains(WS_EX_TOPMOST) {
+            return false;
+        }
+        let mut r = RECT::default();
+        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetWindowRect(h, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
+            return false;
+        }
+        let exe = process_path(pid(h)).unwrap_or_default();
+        is_toast_banner_window(CORE_WINDOW, &exe, &title(id(h)), true, false, r, m.rcMonitor)
+    }
+}
+
+/// Hide Windows' native toast notification banners while Smooth handles notifications.
+/// Safe across `taskkill /F`: never modifies system settings; Windows shows the next banner automatically once Smooth exits.
+pub static HIDE_TOASTS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
@@ -573,10 +622,25 @@ pub fn watch(post: Post<Change>) {
                 MOVED.set(Some(now));
                 Change::Moved
             }
+            EVENT_OBJECT_UNCLOAKED => {
+                if HIDE_TOASTS.load(Relaxed) && is_toast_banner(h) {
+                    unsafe {
+                        let _ = ShowWindowAsync(h, SW_HIDE);
+                    }
+                    return;
+                }
+                Change::List
+            }
             EVENT_OBJECT_SHOW => {
                 match class(h).as_str() {
                     "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => {}
                     ISLAND if is_bubble(h) => return tell(Change::Bubble(id(h))),
+                    CORE_WINDOW if HIDE_TOASTS.load(Relaxed) && is_toast_banner(h) => {
+                        unsafe {
+                            let _ = ShowWindowAsync(h, SW_HIDE);
+                        }
+                        return;
+                    }
                     _ => return,
                 }
                 // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.
@@ -734,5 +798,34 @@ mod tests {
         assert!(!is_shell_overlay("CabinetWClass", r"C:\Windows\explorer.exe"));
         assert!(!is_shell_overlay("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
         assert!(!is_shell_overlay("GLFW30", r"C:\Program Files\Java\bin\javaw.exe"));
+    }
+    #[test]
+    fn toast_banner_matcher_targets_only_windows_notification_popups() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let she = r"C:\Windows\SystemApps\Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe";
+
+        // Standard LTR Windows 11 toast banner (expanded & initial 0-height show frame).
+        assert!(is_toast_banner_window(CORE_WINDOW, she, "New notification", true, false, RECT { left: 1524, top: 870, right: 1920, bottom: 1022 }, screen));
+        assert!(is_toast_banner_window(CORE_WINDOW, she, "New notification", true, false, RECT { left: 1524, top: 1022, right: 1920, bottom: 1022 }, screen));
+        // Localized Arabic RTL toast banner anchored on the left screen edge.
+        assert!(is_toast_banner_window(CORE_WINDOW, she, "إشعار جديد", true, false, RECT { left: 0, top: 800, right: 396, bottom: 1030 }, screen));
+        // Interactive messaging toast with inline reply box (slightly taller).
+        assert!(is_toast_banner_window(CORE_WINDOW, she, "New notification", true, false, RECT { left: 1524, top: 740, right: 1920, bottom: 1020 }, screen));
+
+        // Must NOT match Notification Center (tall), Quick Settings (foreground/title), XAML 1x1 host, Start, or apps.
+        assert!(!is_toast_banner_window(CORE_WINDOW, she, "Notification Center", true, false, RECT { left: 1524, top: 40, right: 1920, bottom: 1030 }, screen));
+        assert!(!is_toast_banner_window(CORE_WINDOW, she, "New notification", true, false, RECT { left: 1524, top: 40, right: 1920, bottom: 1030 }, screen));
+        assert!(!is_toast_banner_window(CORE_WINDOW, she, "Quick settings", true, true, RECT { left: 1524, top: 560, right: 1920, bottom: 1020 }, screen));
+        assert!(!is_toast_banner_window(CORE_WINDOW, she, "DesktopWindowXamlSource", true, false, RECT { left: 0, top: 0, right: 1, bottom: 1 }, screen));
+        assert!(!is_toast_banner_window(
+            CORE_WINDOW,
+            r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe",
+            "Start",
+            true,
+            false,
+            RECT { left: 1524, top: 870, right: 1920, bottom: 1022 },
+            screen,
+        ));
+        assert!(!is_toast_banner_window("Chrome_WidgetWin_1", r"C:\Program Files\App\app.exe", "Popup", true, false, RECT { left: 1524, top: 870, right: 1920, bottom: 1022 }, screen));
     }
 }

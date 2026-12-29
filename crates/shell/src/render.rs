@@ -184,6 +184,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.cfg.bar.quick_shortcuts = vec![CopyText, Record, Clipboard, Desktops, Project, TaskManager, Calculator, Lock];
             What::Quick(Quick::Main)
         }
+        "quick-input" => {
+            use smooth_core::config::QuickShortcut::*;
+            st.cfg.bar.quick_shortcuts = vec![Emoji, PenMenu, TouchKeyboard, Clipboard, CopyText, Record, Desktops, Project];
+            st.cfg.bar.emoji_icon = true;
+            st.cfg.bar.pen_icon = true;
+            st.cfg.bar.touch_keyboard_icon = true;
+            What::Quick(Quick::Main)
+        }
         "tray-quick" | "tray-pins" | "tray-bar" => {
             for (id, label) in [
                 ("Microsoft.Windows.Explorer", "Explorer"),
@@ -259,6 +267,159 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-language" => What::Menu(Menu::Language),
         "menu-quick-tile" => What::Menu(Menu::QuickTile(3)),
         "menu-quick-shortcut" => What::Menu(Menu::QuickShortcut(3)),
+        "menu-companion" => What::Menu(Menu::Companion),
+        "menu-ollama-model" => {
+            st.ollama_models = vec!["gemma3:4b".into(), "llama3.2:latest".into(), "mistral:7b".into(), "qwen2.5:7b".into(), "qwen2.5-coder:14b".into()];
+            What::Menu(Menu::OllamaModel)
+        }
+        "companion" | "companion-chat" | "companion-agent" => {
+            use smooth_core::agent::AgentPage;
+            use smooth_core::ai_chat::{ChatMessage, ChatRole};
+            st.field = Some(Field::Companion);
+            if name == "companion-chat" {
+                st.cfg.companion.provider = smooth_core::config::CompanionProvider::Ollama;
+                st.chat = vec![
+                    ChatMessage::user("Translate: Good morning, hope your day goes smoothly!"),
+                    ChatMessage::assistant("صباح الخير، أتمنى أن يمر يومك بسلاسة!"),
+                    ChatMessage::user("Summarize why Rust prevents data races"),
+                ];
+                st.chat_busy = true;
+                st.companion.start_thinking(true);
+                st.companion.think_step = 5;
+            } else if name == "companion-agent" {
+                st.cfg.companion.provider = smooth_core::config::CompanionProvider::BuiltIn;
+                st.agent_undo = Some(st.cfg.clone());
+                st.chat = vec![
+                    ChatMessage::user("انقل الشريط للأعلى والوضع الليلي"),
+                    ChatMessage {
+                        role: ChatRole::Assistant, text: "تم نقل شريط المهام إلى الأعلى.\nتم تفعيل الوضع الداكن.".into(), error: false, undoable: true, open_page: None, choices: vec![]
+                    },
+                    ChatMessage::user("How do I customize Quick Settings buttons?"),
+                    ChatMessage {
+                        role: ChatRole::Assistant,
+                        text: "Right-click any tile/button in Quick Settings to swap it, or configure all slots in Settings → Bar.".into(),
+                        error: false,
+                        undoable: false,
+                        open_page: Some(AgentPage::SettingsBar),
+                        choices: vec![],
+                    },
+                ];
+            }
+            What::Companion
+        }
+        "companion-calm"
+        | "companion-happy"
+        | "companion-wink"
+        | "companion-curious"
+        | "companion-focus"
+        | "companion-music"
+        | "companion-sleepy"
+        | "companion-surprised"
+        | "companion-surprised-right"
+        | "companion-annoyed"
+        | "companion-angry"
+        | "companion-held"
+        | "companion-dizzy"
+        | "companion-thinking"
+        | "companion-speaking"
+        | "companion-weather-cold"
+        | "companion-weather-hot"
+        | "companion-weather-rain"
+        | "companion-weather-snow"
+        | "companion-weather-wind"
+        | "companion-weather-storm"
+        | "companion-weather-fog"
+        | "companion-weather-sun"
+        | "companion-weather-moon" => {
+            use smooth_core::companion::{Mood, Sticker, WeatherMood};
+            let (mood, gaze, sticker, day) = match name {
+                "companion-happy" => (Mood::Happy, (0.0, 0.0), Some(Sticker::Heart), true),
+                "companion-wink" => (Mood::Wink, (0.2, -0.1), Some(Sticker::Sparkle), true),
+                "companion-curious" => (Mood::Curious, (0.7, -0.4), Some(Sticker::Idea), true),
+                "companion-focus" => (Mood::Focus, (0.0, 0.0), Some(Sticker::Focus), true),
+                "companion-music" => (Mood::Music, (0.3, -0.2), Some(Sticker::Music), true),
+                "companion-sleepy" => (Mood::Sleepy, (0.0, 0.3), Some(Sticker::Sleep), true),
+                "companion-surprised" => (Mood::Surprised, (-1.0, -0.16), Some(Sticker::Alert), true),
+                "companion-surprised-right" => (Mood::Surprised, (1.0, -0.16), Some(Sticker::Alert), true),
+                "companion-annoyed" => (Mood::Annoyed, (0.0, 0.05), None, true),
+                "companion-angry" => (Mood::Angry, (0.0, 0.08), Some(Sticker::Angry), true),
+                "companion-held" => (Mood::Held, (0.65, -0.15), None, true),
+                "companion-dizzy" => (Mood::Dizzy, (0.0, 0.0), Some(Sticker::Dizzy), true),
+                "companion-thinking" => (Mood::Thinking, (0.35, -0.30), Some(Sticker::Thinking), true),
+                "companion-speaking" => (Mood::Speaking, (0.0, 0.0), Some(Sticker::Sparkle), true),
+                "companion-weather-cold" => (Mood::Weather(WeatherMood::Cold), (0.0, 0.0), Some(Sticker::Cold), true),
+                "companion-weather-hot" => (Mood::Weather(WeatherMood::Hot), (0.0, 0.0), Some(Sticker::Hot), true),
+                "companion-weather-rain" => (Mood::Weather(WeatherMood::Rain), (0.0, 0.0), Some(Sticker::Rain), true),
+                "companion-weather-snow" => (Mood::Weather(WeatherMood::Snow), (0.0, 0.0), Some(Sticker::Snow), true),
+                "companion-weather-wind" => (Mood::Weather(WeatherMood::Windy), (0.0, 0.0), Some(Sticker::Wind), true),
+                "companion-weather-storm" => (Mood::Weather(WeatherMood::Storm), (0.0, 0.0), Some(Sticker::Storm), true),
+                "companion-weather-fog" => (Mood::Weather(WeatherMood::Fog), (0.0, 0.0), Some(Sticker::Fog), true),
+                "companion-weather-sun" => (Mood::Weather(WeatherMood::Pleasant), (0.0, 0.0), Some(Sticker::Sun), true),
+                "companion-weather-moon" => (Mood::Weather(WeatherMood::Pleasant), (0.0, 0.0), Some(Sticker::Moon), false),
+                _ => (Mood::Calm, (0.45, -0.25), None, true),
+            };
+            st.companion.mood = mood;
+            st.companion.gaze = gaze;
+            st.companion.target_gaze = gaze;
+            st.companion.sticker = sticker;
+            st.companion.weather_day = day;
+            if mood == Mood::Dizzy {
+                st.companion.dizzy_step = 4;
+            } else if mood == Mood::Music {
+                st.companion.dance_step = 4;
+            } else if mood == Mood::Thinking {
+                st.companion.thinking = true;
+                st.companion.think_step = 5;
+            } else if mood == Mood::Speaking {
+                st.companion.speak_step = 10;
+            } else if matches!(mood, Mood::Weather(_)) {
+                st.companion.weather_step = if name == "companion-weather-storm" { 2 } else { 10 };
+            }
+            let mut out = vec![What::Island(Island::Companion)];
+            if let Some(s) = sticker {
+                out.push(What::Sticker(s));
+            }
+            return Some(out);
+        }
+        "sticker-heart" | "sticker-sparkle" | "sticker-music" | "sticker-sleep" | "sticker-focus" | "sticker-idea" | "sticker-alert" | "sticker-angry" | "sticker-dizzy" | "sticker-thinking"
+        | "sticker-cold" | "sticker-hot" | "sticker-rain" | "sticker-snow" | "sticker-wind" | "sticker-storm" | "sticker-fog" | "sticker-sun" | "sticker-moon" => {
+            use smooth_core::companion::Sticker;
+            if let Some(w) = &mut st.weather {
+                match name {
+                    "sticker-cold" => (w.temp, w.feels, w.wind) = (8.0, 6.0, 10.0),
+                    "sticker-hot" => (w.temp, w.feels, w.wind) = (34.0, 36.0, 6.0),
+                    "sticker-rain" => (w.temp, w.feels, w.wind) = (14.0, 13.0, 14.0),
+                    "sticker-snow" => (w.temp, w.feels, w.wind) = (-1.0, -4.0, 10.0),
+                    "sticker-wind" => (w.temp, w.feels, w.wind) = (18.0, 16.0, 38.0),
+                    "sticker-storm" => (w.temp, w.feels, w.wind) = (16.0, 15.0, 28.0),
+                    "sticker-fog" => (w.temp, w.feels, w.wind) = (15.0, 14.0, 4.0),
+                    "sticker-sun" => (w.temp, w.feels, w.wind) = (17.0, 16.0, 8.0),
+                    "sticker-moon" => (w.temp, w.feels, w.wind) = (12.0, 11.0, 5.0),
+                    _ => {}
+                }
+            }
+            What::Sticker(match name {
+                "sticker-heart" => Sticker::Heart,
+                "sticker-sparkle" => Sticker::Sparkle,
+                "sticker-music" => Sticker::Music,
+                "sticker-sleep" => Sticker::Sleep,
+                "sticker-focus" => Sticker::Focus,
+                "sticker-idea" => Sticker::Idea,
+                "sticker-angry" => Sticker::Angry,
+                "sticker-dizzy" => Sticker::Dizzy,
+                "sticker-thinking" => Sticker::Thinking,
+                "sticker-cold" => Sticker::Cold,
+                "sticker-hot" => Sticker::Hot,
+                "sticker-rain" => Sticker::Rain,
+                "sticker-snow" => Sticker::Snow,
+                "sticker-wind" => Sticker::Wind,
+                "sticker-storm" => Sticker::Storm,
+                "sticker-fog" => Sticker::Fog,
+                "sticker-sun" => Sticker::Sun,
+                "sticker-moon" => Sticker::Moon,
+                _ => Sticker::Alert,
+            })
+        }
         "menu-input-language" => {
             st.input_langs = vec![
                 os::util::InputLang { hkl: 0x0409_0409, code: "EN".into(), name: "English (United States)".into() },

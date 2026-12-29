@@ -21,6 +21,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
+    // The companion lives on the primary screen only.
+    items.retain(|i| i.kind != Island::Companion || st.main == 0 || ctx.monitor == st.main);
     // The apps take what the others leave.
     let n = st.tasks_on(ctx.monitor).len();
     loop {
@@ -248,5 +250,21 @@ mod tests {
             let r = at(&st, ctx, x, 767.0, (200.0, 300.0));
             assert!(r.x >= MARGIN && r.right() <= ctx.w - MARGIN && r.bottom() <= ctx.h);
         }
+    }
+
+    #[test]
+    fn companion_appears_only_on_the_primary_screen() {
+        let sh = shared();
+        let (mut primary, mut st) = screen(1920.0, 1080.0);
+        primary.monitor = 1;
+        st.main = 1;
+        assert!(st.cfg.bar.order.contains(&Island::Companion));
+        let mut secondary = primary;
+        secondary.monitor = 2;
+
+        let on_main = islands(&st, &sh, &mut primary, None);
+        let on_other = islands(&st, &sh, &mut secondary, None);
+        assert!(on_main.iter().any(|(i, _)| *i == Island::Companion));
+        assert!(!on_other.iter().any(|(i, _)| *i == Island::Companion));
     }
 }

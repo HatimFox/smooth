@@ -91,6 +91,14 @@ pub enum Tick {
     DragHover,
     /// Keep Start focused and the native taskbar hidden while a minimized game settles.
     GameWake,
+    /// Low-frequency autonomous behaviour for the taskbar companion (stops when idle-asleep).
+    CompanionPulse,
+    /// Short finite animation step for companion blinks and gaze glides.
+    CompanionAnim,
+    /// Clears a transient companion reaction/sticker back to its resting mood.
+    CompanionReset,
+    /// Press-and-hold on the companion island lifts it directly into drag mode.
+    CompanionHold,
 }
 
 struct TrayMenu {
@@ -115,6 +123,7 @@ pub struct Unsaved {
     pub own: bool,
     pub stash: bool,
     pub screen: bool,
+    pub chat: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -153,6 +162,8 @@ impl Services {
 pub struct Run {
     /// Beside the Windows taskbar: no keys taken, nothing hidden.
     pub trial: bool,
+    /// Launched by Windows at sign-in (`--autostart`): wait patiently for Explorer, monitors, and DWM.
+    pub autostart: bool,
     /// Never take the keyboard; for automatic checks.
     pub hands_off: bool,
     /// Only on these screens: the first is bit 0. None of them means whatever the settings say.
@@ -249,6 +260,10 @@ pub struct App {
     pub drag_target: Option<(crate::input::DragTarget, Rect)>,
     /// Focus-handoff guard while a full-screen game finishes minimizing for Start.
     game_wake: smooth_core::game::GameWake,
+    /// Monotonic startup time for companion poke cooldowns.
+    started: Instant,
+    /// Last horizontal position and timestamp while dragging the companion island.
+    companion_drag: Option<(f32, Instant)>,
     quit: bool,
 }
 
@@ -263,12 +278,16 @@ fn power_source_changed(before: Option<power::Battery>, after: Option<power::Bat
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
+        if !run.trial && !run.hands_off {
+            crate::install::sync_autostart();
+        }
         let cfg = Config::load(&file("config.toml"));
         let look = util::system_look();
         win::register()?;
+        let attempts = if run.autostart { 10 } else { 3 };
+        let gfx = retry_startup(attempts, Gfx::new)?;
         let host = win::host()?;
         let (link, rx) = Link::new(host);
-        let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
         st.user = util::user_name();
@@ -277,6 +296,10 @@ impl App {
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
+        if st.cfg.companion.save_history {
+            let loaded: Vec<smooth_core::ai_chat::ChatMessage> = store::load(&file("chat.json"));
+            st.chat = smooth_core::ai_chat::saved_history(&loaded);
+        }
         st.battery = power::battery();
         st.night_light = util::night_light();
         st.nearby_sharing = util::nearby_sharing();
@@ -355,6 +378,8 @@ impl App {
             lang_recheck: false,
             drag_target: None,
             game_wake: Default::default(),
+            started: Instant::now(),
+            companion_drag: None,
             quit: false,
         };
         a.tidy();
@@ -364,7 +389,8 @@ impl App {
         }
         a.look();
         a.windows();
-        a.build()?;
+        let build_attempts = if run.autostart { 8 } else { 3 };
+        retry_startup(build_attempts, || a.build())?;
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
@@ -382,6 +408,12 @@ impl App {
             a.at(t, now);
         }
         a.arrived();
+        if a.st.cfg.bar.order.contains(&Island::Companion) && a.st.cfg.companion.reactions {
+            let reset_ms = a.st.companion.start_welcome(a.st.cfg.companion.stickers);
+            a.dirty |= topic::COMPANION;
+            a.after(Tick::CompanionAnim, 45);
+            a.later(Tick::CompanionReset, reset_ms);
+        }
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
         }
@@ -559,6 +591,22 @@ impl App {
             self.at(Tick::SliderHint, t);
         }
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
+        let comp_on = bar && self.st.cfg.bar.order.contains(&Island::Companion);
+        if comp_on {
+            self.st.companion.late_night = self.is_late_night();
+            if !self.st.companion.is_sleeping() && !self.waiting(Tick::CompanionPulse) {
+                let delay = self.st.companion.next_interval_ms();
+                self.after(Tick::CompanionPulse, delay);
+            }
+        } else {
+            self.cancel(Tick::CompanionPulse);
+            self.cancel(Tick::CompanionAnim);
+            self.cancel(Tick::CompanionReset);
+            self.cancel(Tick::CompanionHold);
+            if self.st.companion.sticker.take().is_some() {
+                self.dirty |= topic::COMPANION;
+            }
+        }
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
             self.listening = player.clone();
@@ -774,6 +822,10 @@ impl App {
             }
             Tick::DragHover => self.drag_hover(),
             Tick::GameWake => self.settle_game_wake(),
+            Tick::CompanionPulse => self.companion_pulse(),
+            Tick::CompanionAnim => self.companion_anim(),
+            Tick::CompanionReset => self.companion_reset(),
+            Tick::CompanionHold => self.companion_hold(),
         }
     }
 
@@ -1002,6 +1054,10 @@ impl App {
                 self.dirty |= topic::PLAYERS;
             }
             Msg::Track(t) => {
+                let prev_title = st.track.as_ref().map(|t| t.title.clone()).unwrap_or_default();
+                let was_music = st.track.as_ref().is_some_and(Self::is_companion_music);
+                let now_music = t.as_ref().is_some_and(Self::is_companion_music);
+                let next_title = t.as_ref().map(|t| t.title.clone()).unwrap_or_default();
                 let new = t.as_ref().and_then(|t| t.cover.clone());
                 match new {
                     Some(p) => {
@@ -1014,6 +1070,14 @@ impl App {
                 }
                 st.track = t;
                 self.dirty |= topic::MEDIA;
+                let started = !was_music && now_music;
+                let next_song = was_music && now_music && !next_title.is_empty() && next_title != prev_title;
+                if started || next_song {
+                    self.companion_music_change(started);
+                } else if was_music && !now_music && self.st.companion.mood == smooth_core::companion::Mood::Music {
+                    self.st.companion.stop_dance();
+                    self.companion_reset();
+                }
             }
             Msg::Levels(v) => {
                 let playing = st.track.as_ref().is_some_and(|t| t.playing);
@@ -1189,8 +1253,13 @@ impl App {
             }
             Msg::Weather(w) => match w {
                 Some(w) => {
+                    let prev_kind = st.weather.as_ref().map(smooth_core::companion::classify_weather);
+                    let next_kind = smooth_core::companion::classify_weather(&w);
                     st.weather = Some(w);
                     self.dirty |= topic::WEATHER;
+                    if smooth_core::companion::should_react_weather_change(prev_kind, next_kind) {
+                        self.companion_weather_react();
+                    }
                 }
                 // Perhaps there is no network yet.
                 None => self.later(Tick::Weather, 60_000),
@@ -1269,9 +1338,71 @@ impl App {
                 } else if self.copy(&text) {
                     let preview = text.lines().next().unwrap_or(&text);
                     self.say(tr("Copied"), preview);
+                    self.companion_react(smooth_core::companion::Mood::Happy, Some(smooth_core::companion::Sticker::Idea), 2400);
                 }
             }
             Msg::OcrText(None) => {}
+            Msg::AiChunk(turn, delta) => {
+                if turn != self.st.chat_turn || delta.is_empty() {
+                    return;
+                }
+                if self.st.chat_streaming {
+                    if let Some(last) = self.st.chat.last_mut().filter(|m| m.role == smooth_core::ai_chat::ChatRole::Assistant && !m.error) {
+                        last.text.push_str(&delta);
+                    }
+                } else {
+                    self.st.chat_streaming = true;
+                    self.st.chat.push(smooth_core::ai_chat::ChatMessage::assistant(delta));
+                }
+                self.st.companion.on_stream_chunk();
+                self.reveal = true;
+                self.dirty |= topic::COMPANION | topic::VIEW;
+                if !self.waiting(Tick::CompanionAnim) {
+                    self.after(Tick::CompanionAnim, 45);
+                }
+            }
+            Msg::AiDone(turn, res) => {
+                if turn != self.st.chat_turn {
+                    return;
+                }
+                self.st.chat_busy = false;
+                self.st.chat_streaming = false;
+                let ok = match res {
+                    Ok(()) => {
+                        if let Some(last) = self.st.chat.last_mut().filter(|m| m.role == smooth_core::ai_chat::ChatRole::Assistant && !m.error) {
+                            last.text = last.text.trim().to_string();
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        self.st.chat.push(smooth_core::ai_chat::ChatMessage::err(err));
+                        false
+                    }
+                };
+                if self.st.cfg.companion.save_history {
+                    self.unsaved.chat = true;
+                    self.after(Tick::Save, 500);
+                }
+                let reset_ms = self.st.companion.finish_thinking(ok, self.st.cfg.companion.stickers);
+                self.reveal = true;
+                self.dirty |= topic::COMPANION | topic::VIEW;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            Msg::OllamaModels(models) => {
+                if models != self.st.ollama_models {
+                    self.st.ollama_models = models;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::AgentStats { prompt, stats, top_cpu, top_mem } => {
+                self.st.chat_busy = false;
+                self.st.stats = stats;
+                self.st.top = top_cpu.clone();
+                let ctx = self.build_agent_context(&top_cpu, &top_mem);
+                let reply = smooth_core::agent::answer_offline(&prompt, &self.st.cfg, &ctx);
+                self.companion_apply_agent(reply);
+            }
         }
     }
 
@@ -1383,6 +1514,9 @@ impl App {
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
+        self.cancel(Tick::CompanionHold);
+        self.companion_drag = None;
+        self.st.companion.dragging = false;
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
@@ -1426,6 +1560,8 @@ impl App {
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
+        let companion = self.st.cfg.bar.order.contains(&Island::Companion);
+        keys::COMPANION.store(on && g.win_key && companion, Relaxed);
         if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) {
             keys::start(self.link.post(Msg::Key));
         } else {
@@ -1435,6 +1571,7 @@ impl App {
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         self.take_keys();
+        self.sync_hide_toasts();
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
@@ -1449,6 +1586,10 @@ impl App {
             self.st.tray.clear();
         }
         self.reserve();
+    }
+    fn sync_hide_toasts(&self) {
+        let hide = !self.run.trial && !self.game && self.st.cfg.alerts.hide_windows_banners && self.st.cfg.reads_notifications() && !self.st.notes_denied;
+        wins::HIDE_TOASTS.store(hide, Relaxed);
     }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
@@ -1617,6 +1758,7 @@ impl App {
             if game {
                 self.close(false);
                 self.take_keys();
+                self.sync_hide_toasts();
             } else {
                 self.take_over();
             }
@@ -1773,6 +1915,7 @@ impl App {
         let island = match &what {
             What::Widget(i) => *i,
             What::Weather | What::Quick(_) => Island::Status,
+            What::Companion => Island::Companion,
             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
             What::Windows(_) | What::Desktops => Island::Apps,
             _ => Island::Pill,
@@ -1909,6 +2052,13 @@ impl App {
                 self.st.desktops = os::desktops::list();
                 self.dirty |= topic::DESKTOPS;
             }
+            What::Companion => {
+                self.set_field(Some(Field::Companion));
+                self.reveal = true;
+                if self.st.cfg.companion.provider == smooth_core::config::CompanionProvider::Ollama && self.st.ollama_models.is_empty() {
+                    jobs::ollama_models(&self.link, &self.st.cfg.companion);
+                }
+            }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
@@ -1922,11 +2072,22 @@ impl App {
             }
             What::Settings(_) => {
                 let c = &self.st.cfg;
-                for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
+                for (f, t) in [
+                    (Field::Name, &c.general.name),
+                    (Field::Font, &c.look.font),
+                    (Field::Github, &c.feeds.github),
+                    (Field::CompanionModel, &c.companion.model),
+                    (Field::CompanionEndpoint, &c.companion.endpoint),
+                    (Field::CompanionApiKey, &c.companion.api_key),
+                    (Field::CompanionSystemPrompt, &c.companion.system_prompt),
+                ] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                if c.companion.provider == smooth_core::config::CompanionProvider::Ollama {
+                    jobs::ollama_models(&self.link, &c.companion);
+                }
             }
             _ => {}
         }
@@ -2008,9 +2169,13 @@ impl App {
             return;
         }
         match e {
-            notify::Event::Denied => self.st.notes_denied = true,
+            notify::Event::Denied => {
+                self.st.notes_denied = true;
+                self.sync_hide_toasts();
+            }
             notify::Event::All(v, new) => {
                 self.st.notes_denied = false;
+                self.sync_hide_toasts();
                 self.st.notes = v;
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;
@@ -2053,6 +2218,7 @@ impl App {
         if self.st.cfg.alerts.in_pill && !self.quiet() {
             self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
             self.dirty |= topic::NOTES;
+            self.companion_notify();
         }
     }
     /// A message of our own.
@@ -2345,11 +2511,24 @@ impl App {
             self.st.notes.clear();
             self.st.notes_denied = false;
         }
+        if was.alerts.hide_windows_banners != now.alerts.hide_windows_banners || was.reads_notifications() != now.reads_notifications() {
+            self.sync_hide_toasts();
+        }
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
         }
         if was.ai != now.ai {
             self.after(Tick::Limits, 0);
+        }
+        if was.companion.provider != now.companion.provider && now.companion.provider == smooth_core::config::CompanionProvider::Ollama {
+            jobs::ollama_models(&self.link, &now.companion);
+        }
+        if was.companion.save_history != now.companion.save_history {
+            self.unsaved.chat = true;
+            self.after(Tick::Save, 200);
+        }
+        if was.bar.order.contains(&Island::Companion) != now.bar.order.contains(&Island::Companion) {
+            self.take_keys();
         }
         if now.general.updates && !was.general.updates {
             self.look_for_update();
@@ -2373,6 +2552,918 @@ impl App {
         self.dirty = topic::ALL;
     }
 
+    fn is_companion_music(t: &os::media::Track) -> bool {
+        t.playing && smooth_core::companion::is_music_track(&t.app, &t.title, &t.artist, t.duration, t.can_next || t.can_prev)
+    }
+
+    fn is_late_night(&self) -> bool {
+        let hour = smooth_core::date::minutes(self.st.now) / 60;
+        !(6..23).contains(&hour)
+    }
+
+    fn companion_baseline(&self) -> smooth_core::companion::Mood {
+        let playing = self.st.track.as_ref().is_some_and(Self::is_companion_music);
+        let focus = self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none());
+        smooth_core::companion::Companion::baseline_mood(playing, focus, self.is_late_night(), self.st.cfg.companion.reactions)
+    }
+
+    fn installed_app_choices(&self) -> Vec<smooth_core::agent::AppChoice> {
+        self.st
+            .apps
+            .iter()
+            .map(|a| {
+                let detail = if a.id.starts_with("steam:") {
+                    "Steam".into()
+                } else if !a.target.is_empty() {
+                    let p = std::path::Path::new(&a.target);
+                    p.parent().and_then(|d| d.file_name()).or_else(|| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                } else if a.id.contains('!') {
+                    "Store".into()
+                } else {
+                    String::new()
+                };
+                smooth_core::agent::AppChoice { id: a.id.clone(), name: a.name.clone(), detail, op: smooth_core::agent::AppChoiceOp::Launch }
+            })
+            .collect()
+    }
+
+    fn running_app_choices(&self) -> Vec<smooth_core::agent::AppChoice> {
+        use smooth_core::agent::{AppChoice, AppChoiceOp};
+        let mut out: Vec<AppChoice> =
+            self.st.tasks.iter().filter(|t| !t.windows.is_empty()).map(|t| AppChoice { id: t.id.clone(), name: self.st.app_name(&t.id), detail: String::new(), op: AppChoiceOp::Close }).collect();
+        let open_pids: std::collections::HashSet<u32> = self.st.wins.iter().map(|w| w.pid).collect();
+        let mut seen_tray_pids = std::collections::HashSet::new();
+        for icon in &self.st.tray {
+            if !icon.available() {
+                continue;
+            }
+            let pid = os::tray::owner_pid(icon);
+            if pid == 0 || open_pids.contains(&pid) || !seen_tray_pids.insert(pid) {
+                continue;
+            }
+            let name = icon.tip.lines().next().unwrap_or("").trim();
+            if !name.is_empty() {
+                out.push(AppChoice { id: format!("pid:{pid}"), name: name.to_string(), detail: "Tray".into(), op: AppChoiceOp::EndTask });
+            }
+        }
+        out
+    }
+
+    fn companion_close_app(&self, id: &str) {
+        for w in &self.st.wins {
+            if self.st.owner.get(&w.hwnd).is_some_and(|o| o == id) {
+                wins::close(w.hwnd);
+            }
+        }
+    }
+
+    fn companion_end_task(&mut self, id: &str) {
+        if let Some(pid) = id.strip_prefix("pid:").and_then(|s| s.parse::<u32>().ok()) {
+            if !wins::end_task(pid) {
+                self.say(tr("Windows did not allow it"), "");
+            }
+            return;
+        }
+        let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd).is_some_and(|o| o == id)).map(|w| w.pid).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
+        if failed > 0 {
+            self.say(tr("Windows did not allow it"), &self.st.app_name(id));
+        }
+    }
+
+    fn build_agent_context(&self, top_cpu: &[os::stats::Process], top_mem: &[os::stats::Process]) -> smooth_core::agent::AgentContext {
+        let day = self.st.today();
+        let user_name = smooth_core::controls::display_name(&self.st.cfg.general.name, &self.st.user).to_string();
+        let weather = self.st.weather.as_ref().map(|w| {
+            let today_range = w.days.first().map(|(_, lo, hi, _)| format!("{} – {}", crate::views::bar::degrees(&self.st, *lo), crate::views::bar::degrees(&self.st, *hi))).unwrap_or_default();
+            let tomorrow = w
+                .days
+                .get(1)
+                .map(|(_, lo, hi, sky)| format!("{} – {} · {}", crate::views::bar::degrees(&self.st, *lo), crate::views::bar::degrees(&self.st, *hi), crate::views::widgets::sky_name(*sky)))
+                .unwrap_or_default();
+            smooth_core::agent::WeatherSnapshot {
+                city: self.st.cfg.weather.town.as_ref().map(|t| t.name.clone()).unwrap_or_default(),
+                temp: crate::views::bar::degrees(&self.st, w.temp),
+                feels: crate::views::bar::degrees(&self.st, w.feels),
+                sky: crate::views::widgets::sky_name(w.sky).into(),
+                wind: format!("{:.0} {}", w.wind, tr("km/h")),
+                humidity: w.humidity.round().clamp(0.0, 100.0) as u8,
+                today_range,
+                tomorrow,
+            }
+        });
+        let now_playing =
+            self.st.track.as_ref().filter(|t| t.playing && !t.title.trim().is_empty()).map(|t| if t.artist.trim().is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.artist) });
+        let disks = self
+            .st
+            .stats
+            .disks
+            .iter()
+            .map(|d| smooth_core::agent::DiskSnapshot {
+                letter: d.letter,
+                label: d.label.clone(),
+                free_gb: d.free as f32 / (1024.0 * 1024.0 * 1024.0),
+                total_gb: d.total as f32 / (1024.0 * 1024.0 * 1024.0),
+                busy_pct: (d.busy * 100.0).round().clamp(0.0, 100.0) as u8,
+            })
+            .collect();
+        let proc_name = |exe: &str| std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.to_string());
+        let self_exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let is_self = |exe: &str| {
+            let low = exe.to_lowercase();
+            (!self_exe.is_empty() && low == self_exe) || proc_name(exe).eq_ignore_ascii_case("smooth")
+        };
+        // Exclude Smooth itself (observer effect from sampling & repainting).
+        let top_cpu_list = top_cpu.iter().filter(|p| !is_self(&p.exe) && p.cpu >= 0.005).take(3).map(|p| (proc_name(&p.exe), (p.cpu * 100.0).round().clamp(1.0, 100.0) as u8)).collect();
+        let top_mem_list = top_mem.iter().filter(|p| !is_self(&p.exe) && p.memory > 0).take(3).map(|p| (proc_name(&p.exe), p.memory as f32 / (1024.0 * 1024.0))).collect();
+        let audio_device = self.st.sound.devices.iter().find(|d| d.id == self.st.sound.device).map(|d| d.name.clone()).unwrap_or_default();
+        let brightness_pct = smooth_core::controls::average_brightness(&self.st.screens.iter().map(|s| s.level).collect::<Vec<_>>()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+        let timer = self.st.timer.as_ref().map(|t| (t.focus, smooth_core::i18n::exact(t.left().as_secs() as i64), t.paused.is_some()));
+        let pending_todos = self.st.todos.iter().filter(|t| !t.done).map(|t| t.text.clone()).collect();
+        let notifications = self.st.notes.iter().take(6).map(|n| (n.app.clone(), n.title.clone())).collect();
+        let last_clip = self.st.stash.items.iter().find_map(|i| match &i.kind {
+            StashKind::Text(s) if !s.trim().is_empty() => {
+                let single = s.trim().replace(['\r', '\n'], " ");
+                let mut clipped: String = single.chars().take(64).collect();
+                if single.chars().count() > 64 {
+                    clipped.push('…');
+                }
+                Some(clipped)
+            }
+            _ => None,
+        });
+        let desktops = self.st.desktops.iter().enumerate().map(|(i, d)| if d.name.trim().is_empty() { format!("Desktop {}", i + 1) } else { d.name.clone() }).collect();
+        let active_desktop = self.st.desktops.iter().position(|d| d.active).unwrap_or(0);
+        let utc_now = util::now();
+        let ai_limits = self
+            .st
+            .accounts
+            .iter()
+            .filter_map(|p| {
+                let w = p.main(self.st.cfg.ai.number, utc_now)?;
+                let left = (100.0 - w.used).round().clamp(0.0, 100.0) as u8;
+                Some(format!("{}: {left}% left", p.name))
+            })
+            .collect();
+        let total_screen = self.st.screen.total(day);
+        let screen_time_today = if total_screen > 0 { smooth_core::i18n::span(total_screen) } else { String::new() };
+        let screen_time_top = self.st.screen.top(day, 3).into_iter().map(|(id, secs)| (self.st.app_name(&id), smooth_core::i18n::span(secs))).collect();
+        let events_today = self.st.agenda(day).into_iter().take(5).map(|(start, _, title, _, _)| format!("{} · {title}", self.st.clock(smooth_core::date::minutes(start)))).collect();
+        let input_langs = self.st.input_langs.iter().map(|l| l.code.clone()).filter(|c| !c.is_empty()).collect();
+        let open_apps = self.st.tasks.iter().filter(|t| !t.windows.is_empty()).map(|t| self.st.app_name(&t.id)).collect();
+
+        smooth_core::agent::AgentContext {
+            user_name,
+            time: self.st.clock(smooth_core::date::minutes(self.st.now)),
+            date: smooth_core::i18n::long_date(day),
+            weather,
+            battery: self.st.battery.map(|b| (b.percent, b.charging)),
+            cpu_pct: (self.st.stats.cpu * 100.0).round().clamp(0.0, 100.0) as u8,
+            mem_used_gb: self.st.stats.mem_used as f32 / (1024.0 * 1024.0 * 1024.0),
+            mem_total_gb: self.st.stats.mem_total as f32 / (1024.0 * 1024.0 * 1024.0),
+            disks,
+            net_down_bps: self.st.stats.down,
+            net_up_bps: self.st.stats.up,
+            top_cpu: top_cpu_list,
+            top_mem: top_mem_list,
+            net_online: self.st.net.online,
+            net_name: self.st.net.name.clone(),
+            net_wireless: self.st.net.wireless,
+            bluetooth: self.st.net.bluetooth,
+            volume_pct: (self.st.sound.volume * 100.0).round().clamp(0.0, 100.0) as u8,
+            muted: self.st.sound.muted,
+            audio_device,
+            brightness_pct,
+            monitor_count: self.st.monitor_count.max(1),
+            night_light: self.st.night_light,
+            quiet: self.st.cfg.alerts.do_not_disturb,
+            now_playing,
+            timer,
+            pending_todos,
+            notifications,
+            clipboard_count: self.st.stash.items.len(),
+            last_clip,
+            desktops,
+            active_desktop,
+            ai_limits,
+            screen_time_today,
+            screen_time_top,
+            events_today,
+            input_lang: self.st.input_lang.code.clone(),
+            input_langs,
+            open_apps,
+            apps: self.installed_app_choices(),
+            running_apps: self.running_app_choices(),
+            pending_choices: self.st.pending_app_choices.clone(),
+            memory: self.st.agent_memory.clone(),
+            turn: self.st.chat.len() / 2,
+        }
+    }
+
+    pub fn companion_pick_app(&mut self, choice: smooth_core::agent::AppChoice) {
+        use smooth_core::agent::{AppChoiceOp, LastIntent};
+        self.st.pending_app_choices.clear();
+        for m in &mut self.st.chat {
+            m.choices.clear();
+        }
+        let ar = self.st.agent_memory.last_ar || self.st.chat.last().is_some_and(|m| smooth_core::ai_chat::is_rtl(&m.text));
+        self.st.agent_memory = smooth_core::agent::AgentMemory {
+            last_intent: Some(match choice.op {
+                AppChoiceOp::Launch => LastIntent::LaunchApp,
+                AppChoiceOp::Close | AppChoiceOp::EndTask => LastIntent::CloseApp,
+            }),
+            last_app: Some(choice.clone()),
+            last_ar: ar,
+            ..Default::default()
+        };
+        let msg = match choice.op {
+            AppChoiceOp::Launch => {
+                if ar {
+                    format!("جاري فتح {}…", choice.name)
+                } else {
+                    format!("Opening {}…", choice.name)
+                }
+            }
+            AppChoiceOp::Close => {
+                if ar {
+                    format!("تم إغلاق {}.", choice.name)
+                } else {
+                    format!("Closed {}.", choice.name)
+                }
+            }
+            AppChoiceOp::EndTask => {
+                if ar {
+                    format!("تم إنهاء {}.", choice.name)
+                } else {
+                    format!("Ended {}.", choice.name)
+                }
+            }
+        };
+        self.st.chat.push(smooth_core::ai_chat::ChatMessage::assistant(msg));
+        if self.st.cfg.companion.save_history {
+            self.unsaved.chat = true;
+            self.after(Tick::Save, 500);
+        }
+        self.dirty |= topic::VIEW;
+        match choice.op {
+            AppChoiceOp::Launch => self.launch(choice.id, false),
+            AppChoiceOp::Close => self.companion_close_app(&choice.id),
+            AppChoiceOp::EndTask => self.companion_end_task(&choice.id),
+        }
+    }
+
+    pub fn companion_send(&mut self, prompt: String) {
+        let text = prompt.trim().to_string();
+        if text.is_empty() || self.st.chat_busy {
+            return;
+        }
+        self.st.chat.push(smooth_core::ai_chat::ChatMessage::user(text.clone()));
+        let user_name = smooth_core::controls::display_name(&self.st.cfg.general.name, &self.st.user).to_string();
+
+        // 1. Follow-up selection when the previous turn asked which matching app to launch/close.
+        if !self.st.pending_app_choices.is_empty() {
+            if let Some(reply) = smooth_core::agent::resolve_pending_app_choice_with_lang(&text, &self.st.pending_app_choices, self.st.agent_memory.last_ar) {
+                self.companion_apply_agent(reply);
+                return;
+            }
+            self.st.pending_app_choices.clear();
+        }
+
+        // 2. Direct Smooth Agent commands always execute instantly offline (<1ms, 0% CPU) regardless of provider.
+        if let Some(reply) = smooth_core::agent::try_execute_command(&text, &self.st.cfg) {
+            self.companion_apply_agent(reply);
+            return;
+        }
+
+        // 3. Direct app launch, close, & contextual app follow-ups ("افتح descord" -> "discord", "أغلقه", "و Chrome") work under every provider.
+        let installed = self.installed_app_choices();
+        if let Some(reply) = smooth_core::agent::try_launch_app(&text, &installed) {
+            self.companion_apply_agent(reply);
+            return;
+        }
+        let running = self.running_app_choices();
+        if let Some(reply) = smooth_core::agent::try_close_app(&text, &running) {
+            self.companion_apply_agent(reply);
+            return;
+        }
+        if let Some(reply) = smooth_core::agent::try_app_followup(&text, &installed, &running, &self.st.agent_memory) {
+            self.companion_apply_agent(reply);
+            return;
+        }
+
+        if self.st.cfg.companion.provider == smooth_core::config::CompanionProvider::BuiltIn {
+            // Take a one-shot live reading only when the user asks about PC resources (or follows up on them) so idle CPU stays 0%.
+            if smooth_core::agent::needs_live_stats_with_memory(&text, &self.st.agent_memory) {
+                self.st.chat_busy = true;
+                self.st.chat_streaming = false;
+                self.cancel(Tick::CompanionReset);
+                self.st.companion.start_thinking(self.st.cfg.companion.stickers);
+                jobs::agent_stats(&self.link, text);
+                self.reveal = true;
+                self.dirty |= topic::COMPANION | topic::VIEW;
+                self.after(Tick::CompanionAnim, 45);
+                return;
+            }
+            let ctx = self.build_agent_context(&self.st.top, &[]);
+            let reply = smooth_core::agent::answer_offline(&text, &self.st.cfg, &ctx);
+            self.companion_apply_agent(reply);
+            return;
+        }
+
+        match smooth_core::ai_chat::build_request(&self.st.cfg.companion, &self.st.chat, &user_name) {
+            Ok(req) => {
+                self.st.chat_busy = true;
+                self.st.chat_streaming = false;
+                if self.st.cfg.companion.save_history {
+                    self.unsaved.chat = true;
+                    self.after(Tick::Save, 500);
+                }
+                self.cancel(Tick::CompanionReset);
+                self.st.companion.start_thinking(self.st.cfg.companion.stickers);
+                self.st.chat_turn = jobs::ai_ask(&self.link, self.st.cfg.companion.clone(), req);
+                self.reveal = true;
+                self.dirty |= topic::COMPANION | topic::VIEW;
+                self.after(Tick::CompanionAnim, 45);
+            }
+            Err(key) => {
+                self.st.chat.push(smooth_core::ai_chat::ChatMessage::err(tr(key)));
+                let reset_ms = self.st.companion.finish_thinking(false, self.st.cfg.companion.stickers);
+                self.reveal = true;
+                self.dirty |= topic::COMPANION | topic::VIEW;
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+        }
+    }
+
+    fn companion_apply_agent(&mut self, reply: smooth_core::agent::AgentReply) {
+        use smooth_core::agent::{AgentAction, TrayIconKind};
+        if reply.undoable {
+            self.st.agent_undo = Some(self.st.cfg.clone());
+            for m in &mut self.st.chat {
+                m.undoable = false;
+            }
+        }
+        // Replace any stale app picker buttons with the latest reply's choices (if any).
+        for m in &mut self.st.chat {
+            m.choices.clear();
+        }
+        self.st.pending_app_choices = reply.choices.clone();
+
+        let at = crate::acts::At { monitor: self.st.main, slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
+        let mut cleared = false;
+        let mut launch_app: Option<String> = None;
+        let mut open_url: Option<String> = None;
+        for act in reply.actions {
+            match act {
+                AgentAction::BarEdge(edge) => self.set(move |c| c.bar.edge = edge),
+                AgentAction::BarHide(hide) => self.set(move |c| c.bar.hide = hide),
+                AgentAction::BarIconSize(px) => self.set(move |c| c.bar.icon_size = px),
+                AgentAction::BarFloatingPanels(on) => self.set(move |c| c.bar.floating_panels = on),
+                AgentAction::BarAllScreens(on) => self.set(move |c| c.bar.all_screens = on),
+                AgentAction::BarIsland { island, show } => self.set(move |c| {
+                    if show {
+                        if !c.bar.order.contains(&island) {
+                            c.bar.order.push(island);
+                        }
+                    } else if !island.fixed() {
+                        c.bar.order.retain(|i| *i != island);
+                    }
+                }),
+                AgentAction::BarTrayIcon { kind, show } => self.set(move |c| match kind {
+                    TrayIconKind::Emoji => c.bar.emoji_icon = show,
+                    TrayIconKind::PenMenu => c.bar.pen_icon = show,
+                    TrayIconKind::TouchKeyboard => c.bar.touch_keyboard_icon = show,
+                }),
+                AgentAction::ResetQuickTiles => self.set(|c| c.bar.reset_quick_tiles()),
+                AgentAction::ResetQuickShortcuts => self.set(|c| c.bar.reset_quick_shortcuts()),
+                AgentAction::Theme(theme) => self.set(move |c| c.look.theme = theme),
+                AgentAction::Accent(accent) => self.set(move |c| c.look.accent = accent),
+                AgentAction::Quiet(on) => self.set(move |c| c.alerts.do_not_disturb = on),
+                AgentAction::NightLight => self.act(Act::NightLight, at),
+                AgentAction::FocusTimer(mins) => {
+                    self.timer(mins * 60, true);
+                    self.companion_react(smooth_core::companion::Mood::Focus, Some(smooth_core::companion::Sticker::Focus), 2600);
+                }
+                AgentAction::CountdownTimer(mins) => self.timer(mins * 60, false),
+                AgentAction::StopTimer => self.act(Act::TimerStop, at),
+                AgentAction::AddTodo(task) => {
+                    let day = self.st.today();
+                    self.st.todos.push(smooth_core::store::Todo { text: task, done: false, day });
+                    self.todos_changed();
+                }
+                AgentAction::Volume(pct) => {
+                    let v = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                    self.st.sound.volume = v;
+                    if v > 0.0 && self.st.sound.muted {
+                        self.st.sound.muted = false;
+                        let _ = self.to.audio.send(audio::Cmd::ToggleMute);
+                    }
+                    let _ = self.to.audio.send(audio::Cmd::Volume(v));
+                    self.dirty |= topic::SOUND;
+                }
+                AgentAction::Mute(mute) => {
+                    if self.st.sound.muted != mute {
+                        self.st.sound.muted = mute;
+                        let _ = self.to.audio.send(audio::Cmd::ToggleMute);
+                        self.dirty |= topic::SOUND;
+                    }
+                }
+                AgentAction::Brightness(pct) => {
+                    let v = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                    for s in &mut self.st.screens {
+                        s.level = v;
+                    }
+                    let _ = self.to.light.send(power::Cmd::SetAll(v));
+                    self.dirty |= topic::SOUND;
+                }
+                AgentAction::NewDesktop => self.act(Act::DesktopNew, at),
+                AgentAction::SwitchDesktop(next) => {
+                    util::thread("desktop-step", move || {
+                        os::keys::desktop_step(next);
+                    });
+                }
+                AgentAction::OpenEmoji => self.act(Act::OpenEmoji, at),
+                AgentAction::OpenPenMenu => self.act(Act::OpenPenMenu, at),
+                AgentAction::ToggleTouchKeyboard => self.act(Act::ToggleTouchKeyboard, at),
+                AgentAction::OpenPage(page) => self.companion_open_page(page),
+                AgentAction::LaunchApp(id) => launch_app = Some(id),
+                AgentAction::CloseApp(id) => self.companion_close_app(&id),
+                AgentAction::EndTask(id) => self.companion_end_task(&id),
+                AgentAction::OpenUrl(url) => open_url = Some(url),
+                AgentAction::CompanionStyle(style) => self.set(move |c| c.companion.style = style),
+                AgentAction::CompanionStickers(on) => self.set(move |c| c.companion.stickers = on),
+                AgentAction::CompanionFollowMouse(on) => self.set(move |c| c.companion.follow_mouse = on),
+                AgentAction::ClearChat => {
+                    self.companion_clear();
+                    cleared = true;
+                }
+            }
+        }
+        if cleared {
+            return;
+        }
+        self.st.agent_memory = reply.memory;
+        self.st.chat.push(smooth_core::ai_chat::ChatMessage {
+            role: smooth_core::ai_chat::ChatRole::Assistant,
+            text: reply.text,
+            error: false,
+            undoable: reply.undoable,
+            open_page: reply.open_page,
+            choices: reply.choices,
+        });
+        if self.st.cfg.companion.save_history {
+            self.unsaved.chat = true;
+            self.after(Tick::Save, 500);
+        }
+        let reset_ms = self.st.companion.finish_thinking(true, self.st.cfg.companion.stickers);
+        self.companion_ensure_pulse();
+        self.reveal = true;
+        self.dirty |= topic::COMPANION | topic::VIEW;
+        self.after(Tick::CompanionAnim, 45);
+        self.later(Tick::CompanionReset, reset_ms);
+
+        // Launch the app/tool AFTER recording the reply so the confirmation persists cleanly in chat.
+        if let Some(id) = launch_app {
+            self.launch(id, false);
+        } else if let Some(url) = open_url {
+            self.act(Act::Url(url), at);
+        }
+    }
+
+    pub fn companion_undo(&mut self) {
+        let Some(prev) = self.st.agent_undo.take() else { return };
+        self.set(move |c| *c = prev);
+        for m in &mut self.st.chat {
+            m.undoable = false;
+        }
+        self.dirty |= topic::VIEW;
+    }
+
+    pub fn companion_open_page(&mut self, page: smooth_core::agent::AgentPage) {
+        use smooth_core::agent::AgentPage;
+        let what = match page {
+            AgentPage::SettingsGeneral => What::Settings(Page::General),
+            AgentPage::SettingsLook => What::Settings(Page::Look),
+            AgentPage::SettingsBar => What::Settings(Page::Bar),
+            AgentPage::SettingsHome => What::Settings(Page::Home),
+            AgentPage::SettingsKeys => What::Settings(Page::Keys),
+            AgentPage::SettingsAi => What::Settings(Page::Ai),
+            AgentPage::Quick => What::Quick(Quick::Main),
+            AgentPage::Home => What::Home,
+            AgentPage::Desktops => What::Desktops,
+            AgentPage::Clips => What::Clips,
+            AgentPage::Weather => What::Weather,
+        };
+        self.open(what, None, None);
+    }
+
+    pub fn companion_quick(&mut self, kind: smooth_core::ai_chat::QuickPrompt) {
+        use smooth_core::ai_chat::QuickPrompt;
+        if self.st.chat_busy {
+            return;
+        }
+        let draft = self.st.draft(Field::Companion).trim().to_string();
+        let source = if !draft.is_empty() && kind != QuickPrompt::SendClipboard {
+            self.st.drafts.insert(Field::Companion, TextBox::default());
+            self.dirty |= topic::EDIT;
+            draft
+        } else {
+            let live = match os::clipboard::read(self.link_host()) {
+                Some(os::clipboard::Clip::Text(s)) if !s.trim().is_empty() => Some(s),
+                _ => None,
+            };
+            live.or_else(|| {
+                self.st.stash.items.iter().find_map(|i| match &i.kind {
+                    StashKind::Text(s) if !s.trim().is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+        };
+        let target = match smooth_core::i18n::language_code() {
+            "fr" => "French",
+            "de" => "German",
+            "es" => "Spanish",
+            "it" => "Italian",
+            "pt" => "Portuguese",
+            "pl" => "Polish",
+            "cs" => "Czech",
+            "hu" => "Hungarian",
+            "ru" => "Russian",
+            "tr" => "Turkish",
+            "vi" => "Vietnamese",
+            "ja" => "Japanese",
+            "ko" => "Korean",
+            "zh-cn" | "zh-tw" => "Chinese",
+            _ => "Arabic",
+        };
+        let Some(prompt) = smooth_core::ai_chat::format_quick_prompt(kind, &source, target) else {
+            self.st.chat.push(smooth_core::ai_chat::ChatMessage::err(tr("Copy some text first")));
+            self.reveal = true;
+            self.dirty |= topic::COMPANION | topic::VIEW;
+            return;
+        };
+        self.companion_send(prompt);
+    }
+
+    pub fn companion_clear(&mut self) {
+        jobs::ai_cancel();
+        self.st.chat.clear();
+        self.st.pending_app_choices.clear();
+        self.st.agent_memory = Default::default();
+        self.st.chat_busy = false;
+        self.st.chat_streaming = false;
+        self.unsaved.chat = true;
+        self.after(Tick::Save, 200);
+        self.st.companion.thinking = false;
+        self.st.companion.think_step = 0;
+        self.st.companion.speak_step = 0;
+        self.st.companion.idle_anim_step = 0;
+        self.companion_reset();
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    fn companion_ensure_pulse(&mut self) {
+        if self.st.cfg.bar.order.contains(&Island::Companion) && !self.st.companion.is_sleeping() && !self.waiting(Tick::CompanionPulse) {
+            let delay = self.st.companion.next_interval_ms();
+            self.after(Tick::CompanionPulse, delay);
+        }
+    }
+
+    pub fn companion_pet(&mut self) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) {
+            return;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let reset_ms = self.st.companion.on_poke(now_ms, self.st.cfg.companion.stickers);
+        self.companion_ensure_pulse();
+        self.dirty |= topic::COMPANION;
+        self.after(Tick::CompanionAnim, 45);
+        self.later(Tick::CompanionReset, reset_ms);
+    }
+
+    pub fn companion_drag_start(&mut self, x: f32) {
+        self.companion_drag = Some((x, Instant::now()));
+        self.cancel(Tick::CompanionReset);
+        self.st.companion.on_drag_start();
+        self.companion_ensure_pulse();
+        self.dirty |= topic::COMPANION;
+        self.after(Tick::CompanionAnim, 45);
+    }
+
+    pub fn companion_drag_move(&mut self, x: f32) {
+        let now = Instant::now();
+        let (dx, dt_ms) = match self.companion_drag.replace((x, now)) {
+            Some((prev_x, prev_at)) => (x - prev_x, now.saturating_duration_since(prev_at).as_millis() as u64),
+            None => (0.0, 16),
+        };
+        self.st.companion.on_drag_move(dx, dt_ms, self.st.cfg.companion.stickers);
+        self.dirty |= topic::COMPANION;
+        if !self.waiting(Tick::CompanionAnim) {
+            self.after(Tick::CompanionAnim, 45);
+        }
+    }
+
+    pub fn companion_drag_end(&mut self) {
+        self.companion_drag = None;
+        let reset_ms = self.st.companion.on_drag_end(self.st.cfg.companion.stickers);
+        self.dirty |= topic::COMPANION;
+        self.after(Tick::CompanionAnim, 45);
+        self.later(Tick::CompanionReset, reset_ms);
+    }
+
+    pub fn companion_weather_react(&mut self) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions || self.st.companion.is_busy() {
+            return;
+        }
+        let Some(w) = self.st.weather.clone() else { return };
+        let reset_ms = self.st.companion.start_weather(&w, self.st.cfg.companion.stickers);
+        self.dirty |= topic::COMPANION;
+        self.after(Tick::CompanionAnim, 45);
+        self.later(Tick::CompanionReset, reset_ms);
+    }
+
+    pub fn companion_music_change(&mut self, started: bool) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions {
+            return;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        if let Some(reset_ms) = self.st.companion.on_music_change(now_ms, started, self.st.cfg.companion.stickers) {
+            self.dirty |= topic::COMPANION;
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
+    }
+
+    pub fn companion_music_dance(&mut self, full: bool) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions {
+            return;
+        }
+        if self.st.companion.is_busy() && self.st.companion.dance_step == 0 {
+            return;
+        }
+        let reset_ms = self.st.companion.start_dance(full, self.st.cfg.companion.stickers);
+        self.dirty |= topic::COMPANION;
+        self.after(Tick::CompanionAnim, 45);
+        self.later(Tick::CompanionReset, reset_ms);
+    }
+
+    fn companion_pill_gaze(&self) -> (f32, f32) {
+        let pill_above = self.st.cfg.bar.edge == Edge::Bottom;
+        if let Some((comp_cx, pill_cx)) = self.screens.iter().find_map(|s| {
+            let comp = s.bar.iter().find(|b| b.0 == Island::Companion)?.1.rect.cx();
+            let pill = s.bar.iter().find(|b| b.0 == Island::Pill)?.1.rect.cx();
+            Some((comp, pill))
+        }) {
+            return smooth_core::companion::notification_gaze(comp_cx, pill_cx, pill_above);
+        }
+        let order = &self.st.cfg.bar.order;
+        let comp_i = order.iter().position(|i| *i == Island::Companion);
+        let pill_i = order.iter().position(|i| *i == Island::Pill);
+        let (c, p) = match (comp_i, pill_i) {
+            (Some(ci), Some(pi)) => (ci as f32 * 100.0, pi as f32 * 100.0),
+            _ => (0.0, 0.0),
+        };
+        smooth_core::companion::notification_gaze(c, p, pill_above)
+    }
+
+    pub fn companion_notify(&mut self) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions {
+            return;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let gaze = self.companion_pill_gaze();
+        if let Some(reset_ms) = self.st.companion.on_notification(now_ms, gaze, self.st.cfg.companion.stickers) {
+            self.dirty |= topic::COMPANION;
+            self.after(Tick::CompanionAnim, 36);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
+    }
+
+    pub fn companion_react(&mut self, mood: smooth_core::companion::Mood, sticker: Option<smooth_core::companion::Sticker>, ms: u64) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions || self.st.companion.is_busy() {
+            return;
+        }
+        if mood == smooth_core::companion::Mood::Music {
+            self.companion_music_dance(sticker == Some(smooth_core::companion::Sticker::Music));
+            return;
+        }
+        self.st.companion.react(mood, sticker, self.st.cfg.companion.stickers);
+        self.dirty |= topic::COMPANION;
+        self.later(Tick::CompanionReset, ms);
+    }
+
+    pub fn companion_look_at(&mut self, screen: usize, x: f32, y: f32) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) {
+            return;
+        }
+        if self.st.companion.dragging
+            || self.st.companion.thinking
+            || self.st.companion.dance_step > 0
+            || self.st.companion.weather_step > 0
+            || self.st.companion.speak_step > 0
+            || matches!(self.st.companion.mood, smooth_core::companion::Mood::Giggle | smooth_core::companion::Mood::Scan | smooth_core::companion::Mood::Yawn | smooth_core::companion::Mood::NodOff)
+            || self.st.companion.sticker == Some(smooth_core::companion::Sticker::Alert)
+            || self.st.companion.mood == smooth_core::companion::Mood::Dizzy
+        {
+            return;
+        }
+        let Some((_, surf)) = self.screens.get(screen).and_then(|s| s.bar.iter().find(|b| b.0 == Island::Companion)) else { return };
+        if self.st.companion.is_sleeping() {
+            // Stay genuinely asleep for distant mouse motion; wake up cleanly only if hovered directly.
+            if !surf.rect.contains(x, y) {
+                return;
+            }
+            let base = self.companion_baseline();
+            self.st.companion.wake_up(base);
+            self.companion_ensure_pulse();
+            self.dirty |= topic::COMPANION;
+            self.after(Tick::CompanionAnim, 45);
+            return;
+        }
+        if !self.st.cfg.companion.follow_mouse {
+            return;
+        }
+        let (gx, gy) = smooth_core::companion::gaze_towards(x, y, surf.rect.cx(), surf.rect.cy());
+        self.st.companion.look_at(gx, gy);
+        if !self.st.companion.is_busy() && surf.rect.contains(x, y) && self.st.companion.mood == smooth_core::companion::Mood::Calm && self.st.cfg.companion.reactions {
+            self.st.companion.mood = smooth_core::companion::Mood::Curious;
+            self.later(Tick::CompanionReset, 1400);
+        }
+        if !self.waiting(Tick::CompanionAnim) {
+            self.after(Tick::CompanionAnim, 36);
+        }
+    }
+
+    fn companion_pulse(&mut self) {
+        use smooth_core::companion::{Mood, Pulse, Sticker};
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.visible || self.game || self.st.companion.is_sleeping() {
+            return;
+        }
+        if self.st.companion.is_busy() {
+            let delay = self.st.companion.next_interval_ms();
+            self.after(Tick::CompanionPulse, delay);
+            return;
+        }
+        let has_weather = self.st.weather.is_some();
+        self.st.companion.late_night = self.is_late_night();
+        let sleep_at = if self.st.companion.late_night { smooth_core::companion::LATE_NIGHT_IDLE_SLEEP_MS } else { smooth_core::companion::IDLE_SLEEP_MS };
+        let music_now = self.st.track.as_ref().is_some_and(Self::is_companion_music);
+        if music_now && self.st.cfg.companion.reactions && util::idle_ms() < sleep_at {
+            let now_ms = self.started.elapsed().as_millis() as u64;
+            if let Some(reset_ms) = self.st.companion.maybe_mid_song_dance(now_ms, self.st.cfg.companion.stickers) {
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+                let delay = self.st.companion.next_interval_ms();
+                self.after(Tick::CompanionPulse, delay);
+                return;
+            }
+        }
+        let pulse = self.st.companion.decide_pulse(util::idle_ms(), self.st.cfg.companion.follow_mouse, self.st.cfg.companion.reactions, has_weather);
+        match pulse {
+            Pulse::Doze => {
+                if self.st.cfg.companion.stickers && self.st.cfg.companion.reactions {
+                    self.st.companion.sticker = Some(Sticker::Sleep);
+                    self.later(Tick::CompanionReset, 3000);
+                }
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                return;
+            }
+            Pulse::Blink => {
+                self.st.companion.start_blink(false);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+            }
+            Pulse::DoubleBlink => {
+                self.st.companion.start_blink(true);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+            }
+            Pulse::GlanceCursor => {
+                let (cx, cy) = util::cursor();
+                if let Some((s, r)) = self.screens.iter().find_map(|s| s.bar.iter().find(|b| b.0 == Island::Companion).map(|b| (s, b.1.rect))) {
+                    let (px, py) = s.desktop_point(cx, cy);
+                    let (gx, gy) = smooth_core::companion::gaze_towards(px, py, r.cx(), r.cy());
+                    self.st.companion.look_at(gx, gy);
+                    if (px - r.cx()).hypot(py - r.cy()) < 260.0 && self.st.companion.mood == Mood::Calm && self.st.cfg.companion.reactions {
+                        self.st.companion.mood = Mood::Curious;
+                        self.later(Tick::CompanionReset, 1800);
+                    }
+                    self.dirty |= topic::COMPANION;
+                    self.after(Tick::CompanionAnim, 45);
+                }
+            }
+            Pulse::LookAround(gx, gy) => {
+                self.st.companion.look_at(gx, gy);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+            }
+            Pulse::Weather => {
+                self.companion_weather_react();
+            }
+            Pulse::WarmSmile(with_sticker) => {
+                let reset_ms = self.st.companion.start_smile(with_sticker, self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            Pulse::CuriousTilt(dir) => {
+                self.st.companion.look_at(dir * 0.72, -0.22);
+                self.st.companion.react(Mood::Curious, None, self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, 2200);
+            }
+            Pulse::Giggle => {
+                let reset_ms = self.st.companion.start_giggle(self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            Pulse::ScanAround => {
+                let reset_ms = self.st.companion.start_scan();
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            Pulse::DrowsyMoment => {
+                let reset_ms = self.st.companion.start_drowsy(self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            Pulse::Yawn => {
+                let reset_ms = self.st.companion.start_yawn(self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            Pulse::NodOff => {
+                let reset_ms = self.st.companion.start_nod_off(self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            Pulse::SurprisedGlance(dir) => {
+                self.st.companion.look_at(dir * 0.85, -0.30);
+                self.st.companion.react(Mood::Surprised, None, self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, 1650);
+            }
+            Pulse::SparkIdea => {
+                self.st.companion.look_at(0.18, -0.38);
+                self.st.companion.react(Mood::Curious, Some(Sticker::Idea), self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, 2200);
+            }
+            Pulse::PlayfulWink => {
+                self.st.companion.react(Mood::Wink, Some(Sticker::Sparkle), self.st.cfg.companion.stickers);
+                self.dirty |= topic::COMPANION;
+                self.later(Tick::CompanionReset, 1800);
+            }
+        }
+        let delay = self.st.companion.next_interval_ms();
+        self.after(Tick::CompanionPulse, delay);
+    }
+
+    fn companion_anim(&mut self) {
+        let more = self.st.companion.advance_frame();
+        self.dirty |= topic::COMPANION;
+        if more {
+            self.after(Tick::CompanionAnim, 45);
+        }
+    }
+
+    fn companion_reset(&mut self) {
+        if self.st.companion.dragging || self.st.companion.thinking {
+            return;
+        }
+        let recenter = self.st.companion.sticker == Some(smooth_core::companion::Sticker::Alert);
+        self.st.companion.sticker = None;
+        self.st.companion.dizzy_step = 0;
+        self.st.companion.shiver_step = 0;
+        self.st.companion.dance_step = 0;
+        self.st.companion.weather_step = 0;
+        self.st.companion.speak_step = 0;
+        self.st.companion.idle_anim_step = 0;
+        if recenter {
+            self.st.companion.target_gaze = (0.0, 0.0);
+        }
+        if !self.st.companion.is_sleeping() {
+            self.st.companion.mood = self.companion_baseline();
+        }
+        self.dirty |= topic::COMPANION;
+        if recenter && self.st.companion.gaze != self.st.companion.target_gaze {
+            self.after(Tick::CompanionAnim, 45);
+        }
+    }
+
     pub fn save(&mut self) {
         let u = std::mem::take(&mut self.unsaved);
         let st = &self.st;
@@ -2392,6 +3483,14 @@ impl App {
         if u.screen {
             ok &= store::save(&file("screen.json"), &st.screen).is_ok();
         }
+        if u.chat {
+            if st.cfg.companion.save_history {
+                let keep = smooth_core::ai_chat::saved_history(&st.chat);
+                ok &= store::save(&file("chat.json"), &keep).is_ok();
+            } else {
+                let _ = std::fs::remove_file(file("chat.json"));
+            }
+        }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
             self.unsaved = u;
@@ -2405,6 +3504,7 @@ impl App {
     fn leave(&mut self) {
         self.screen_time();
         self.save();
+        wins::HIDE_TOASTS.store(false, Relaxed);
         audio::stop_listening();
         keys::stop();
         tray::stop();
@@ -2481,8 +3581,44 @@ impl App {
     }
 }
 
+fn retry_backoff_ms(attempt: usize) -> u64 {
+    ((attempt as u64 + 1) * 500).min(2000)
+}
+
+fn retry_startup<T>(attempts: usize, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut last = None;
+    for attempt in 0..attempts.max(1) {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                last = Some(e);
+                if attempt + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(retry_backoff_ms(attempt)));
+                }
+            }
+        }
+    }
+    Err(last.unwrap())
+}
+
+/// Waits briefly at Windows sign-in until displays (and Explorer's taskbar) exist so startup does
+/// not race early logon initialization. Returns immediately (0 ms) when already ready.
+fn wait_for_desktop(run: Run) {
+    let need_explorer = run.autostart && !run.trial && !run.hands_off;
+    let limit = if run.autostart { Duration::from_secs(20) } else { Duration::from_secs(5) };
+    let since = Instant::now();
+    loop {
+        let ready = !util::monitors().is_empty() && (!need_explorer || !taskbar::explorer_bars().is_empty());
+        if ready || since.elapsed() >= limit {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
+    wait_for_desktop(run);
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
     // Animations need it for as long as the thread runs.
     let _queue =
@@ -2536,5 +3672,14 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+
+    #[test]
+    fn startup_retry_backoff_grows_and_caps_cleanly() {
+        assert_eq!(retry_backoff_ms(0), 500);
+        assert_eq!(retry_backoff_ms(1), 1000);
+        assert_eq!(retry_backoff_ms(2), 1500);
+        assert_eq!(retry_backoff_ms(3), 2000);
+        assert_eq!(retry_backoff_ms(9), 2000);
     }
 }

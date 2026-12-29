@@ -51,8 +51,7 @@ impl App {
                     }
                     self.st.input_langs = util::input_languages();
                     self.refresh_input_lang();
-                    // Align beside the left edge of Quick settings.
-                    self.open_menu(What::Menu(m), at.monitor, at.from.x - 16.0, at.from.bottom() + 19.0);
+                    self.open_menu(What::Menu(m), at.monitor, at.from.right(), at.from.y - 6.0);
                 } else if m == Menu::WifiAdapter {
                     if self.shown.menu.as_ref().is_some_and(|p| p.what == What::Menu(Menu::WifiAdapter)) {
                         self.close_menu();
@@ -146,6 +145,17 @@ impl App {
                 wins::activate(h);
             }
             Act::ShowDesktop => self.show_desktop(),
+            Act::CompanionPet => self.companion_pet(),
+            Act::CompanionQuick(kind) => self.companion_quick(kind),
+            Act::CompanionClear => self.companion_clear(),
+            Act::CompanionUndo => self.companion_undo(),
+            Act::CompanionOpenPage(page) => self.companion_open_page(page),
+            Act::CompanionAppChoice(choice) => self.companion_pick_app(choice),
+            Act::CompanionOllamaRefresh => crate::jobs::ollama_models(&self.link, &self.st.cfg.companion),
+            Act::CompanionPickModel(model) => {
+                self.st.drafts.insert(Field::CompanionModel, TextBox::new(&model));
+                self.set(move |c| c.companion.model = model);
+            }
             Act::DesktopSwitch(to) => {
                 let from = self.st.desktops.iter().position(|d| d.active).unwrap_or(0);
                 self.close(false);
@@ -192,7 +202,10 @@ impl App {
                 let _ = self.to.media.send(c);
             }
             Act::Timer(s) => self.timer(s, false),
-            Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
+            Act::Focus => {
+                self.timer(self.st.cfg.home.focus_minutes * 60, true);
+                self.companion_react(smooth_core::companion::Mood::Focus, Some(smooth_core::companion::Sticker::Focus), 2600);
+            }
             Act::TimerPause => {
                 if let Some(t) = &mut self.st.timer {
                     match t.paused.take() {
@@ -525,6 +538,41 @@ impl App {
                     smooth_platform::keys::record_screen();
                 });
             }
+            Act::OpenEmoji => {
+                let target = if self.shown.panel.is_some() { self.before } else { 0 };
+                if self.shown.panel.is_some() {
+                    self.close(false);
+                }
+                util::thread("emoji", move || {
+                    if target != 0 && wins::exists(target) {
+                        wins::activate(target);
+                        std::thread::sleep(Duration::from_millis(90));
+                    }
+                    smooth_platform::keys::open_emoji();
+                });
+            }
+            Act::OpenPenMenu => {
+                self.expect();
+                if self.shown.panel.is_some() {
+                    self.close(false);
+                }
+                util::thread("pen", || {
+                    util::open("ms-penworkspace:");
+                });
+            }
+            Act::ToggleTouchKeyboard => {
+                let target = if self.shown.panel.is_some() { self.before } else { 0 };
+                if self.shown.panel.is_some() {
+                    self.close(false);
+                }
+                util::thread("touch-kb", move || {
+                    if target != 0 && wins::exists(target) {
+                        wins::activate(target);
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    util::toggle_touch_keyboard();
+                });
+            }
             Act::NightLight => match util::toggle_night_light() {
                 Some(on) => {
                     self.st.night_light = Some(on);
@@ -604,7 +652,7 @@ impl App {
             apps::launch(&id, admin);
         });
     }
-    fn timer(&mut self, secs: i64, focus: bool) {
+    pub(crate) fn timer(&mut self, secs: i64, focus: bool) {
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
         self.cancel(Tick::Second);
         self.dirty |= topic::TIMER;
@@ -642,7 +690,7 @@ impl App {
         }
         clipboard::write(self.link_host(), &clipboard::Clip::Text(t.into()))
     }
-    fn todos_changed(&mut self) {
+    pub(crate) fn todos_changed(&mut self) {
         self.unsaved.todos = true;
         self.after(Tick::Save, 500);
         self.dirty |= topic::LISTS;
@@ -736,7 +784,13 @@ impl App {
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Companion => {
+                if !text.is_empty() {
+                    clear(self);
+                    self.companion_send(text);
+                }
+            }
+            Field::Name | Field::Font | Field::Github | Field::CompanionModel | Field::CompanionEndpoint | Field::CompanionApiKey | Field::CompanionSystemPrompt => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -751,6 +805,15 @@ impl App {
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
             }
+            Field::CompanionModel => self.set(|c| c.companion.model = t),
+            Field::CompanionEndpoint => {
+                self.set(|c| c.companion.endpoint = t);
+                if self.st.cfg.companion.provider == smooth_core::config::CompanionProvider::Ollama {
+                    crate::jobs::ollama_models(&self.link, &self.st.cfg.companion);
+                }
+            }
+            Field::CompanionApiKey => self.set(|c| c.companion.api_key = t),
+            Field::CompanionSystemPrompt => self.set(|c| c.companion.system_prompt = t),
             _ => {}
         }
     }
