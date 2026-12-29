@@ -733,6 +733,11 @@ impl App {
         self.st.volume_until = Some(Instant::now() + Duration::from_millis(1500));
         self.dirty |= topic::SOUND | topic::PILL;
     }
+    pub fn brightness_shown(&mut self, level: f32) {
+        self.st.brightness_level = level.clamp(0.0, 1.0);
+        self.st.brightness_until = Some(Instant::now() + Duration::from_millis(1500));
+        self.dirty |= topic::SOUND | topic::PILL;
+    }
 
     // Text.
 

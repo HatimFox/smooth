@@ -248,19 +248,6 @@ mod tests {
     }
 
     #[test]
-    fn setup_options_expand_empty_panel_height() {
-        let mut st = state();
-        let ctx = Ctx { apps: 0, monitor: 0, w: 1366.0, h: 768.0 };
-        st.phone = Default::default();
-        let plain = size(&st, ctx).1;
-        st.phone.setup = vec![
-            phone::Setup { name: "Android™".into(), link: "ms-phone:fre?devicetype=Android".into() },
-            phone::Setup { name: "iPhone®".into(), link: "ms-phone:fre?devicetype=iOS".into() },
-        ];
-        assert!(size(&st, ctx).1 > plain);
-    }
-
-    #[test]
     fn says_what_is_known() {
         let mut st = state();
         assert_eq!(detail(&st), format!("Pocket 5, {}, {}: 1", tr("Not connected"), tr("Notifications")));

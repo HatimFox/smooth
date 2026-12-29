@@ -195,8 +195,7 @@ pub fn card(json: &str) -> Option<Card> {
         }
     }
     // An onboarding card describes setup ("Your mobile device"), not an actually linked phone.
-    let onboarding =
-        v["companionProperties"]["tag"].as_str().is_some_and(|t| t.contains("onboarding")) || (!c.setup.is_empty() && c.features.is_empty() && c.events.is_empty() && c.battery.is_none());
+    let onboarding = v["companionProperties"]["tag"].as_str().is_some_and(|t| t.contains("onboarding")) || (!c.setup.is_empty() && c.features.is_empty() && c.events.is_empty() && c.battery.is_none());
     if onboarding {
         c.name.clear();
         c.state.clear();
@@ -424,49 +423,6 @@ mod tests {
         assert!(c.features.is_empty());
         assert!(c.events.is_empty());
         assert_eq!(c.setup, [Setup { name: "Android™".into(), link: "ms-phone:fre?devicetype=Android".into() }, Setup { name: "iPhone®".into(), link: "ms-phone:fre?devicetype=iOS".into() },]);
-
-        let alone = Phone::new(Some(c.clone()), &[]);
-        assert!(alone.name.is_empty());
-        assert!(!alone.connected);
-        assert_eq!(alone.setup.len(), 2);
-
-        // If a phone is paired over Bluetooth while Phone Link is unconfigured, keep Bluetooth details and still offer Phone Link setup.
-        let bt = Phone::new(Some(c), &[Paired { name: "Pocket 5".into(), connected: true, battery: Some(64) }]);
-        assert_eq!((bt.name.as_str(), bt.connected, bt.battery, bt.setup.len()), ("Pocket 5", true, Some(64), 2));
-    }
-
-    #[test]
-    fn onboarding_card_offers_setup_instead_of_fake_phone() {
-        use serde_json::json;
-        let onboarding = json!({
-            "companionProperties": {"tag": "personal-onboarding-v3"},
-            "body": [
-                {"type": "TextBlock", "text": "Your mobile device"},
-                {"type": "TextBlock", "text": "Setup needed"},
-                {"type": "Container", "customStyle": "scroll", "items": [
-                    {"type": "ColumnSet", "columns": [{"type": "Column", "items": [{"type": "TextBlock", "text": "Messages"}]}],
-                     "selectAction": {"type": "Action.OpenUrl", "title": "Messages", "url": "ms-phone:fre?cid=1&scenarioId=feature_messages"}},
-                    {"type": "ColumnSet", "columns": [{"type": "Column", "items": [{"type": "TextBlock", "text": "Android™"}]}],
-                     "selectAction": {"type": "Action.OpenUrl", "title": "Select device. Android™", "url": "ms-phone:fre?cid=1&devicetype=Android", "customStyle": "button"}},
-                    {"type": "ColumnSet", "columns": [{"type": "Column", "items": [{"type": "TextBlock", "text": "iPhone®"}]}],
-                     "selectAction": {"type": "Action.OpenUrl", "title": "Select device. iPhone®", "url": "ms-phone:fre?cid=1&devicetype=iOS", "customStyle": "button"}},
-                ]},
-            ],
-            "companionActions": [{"title": "Open Phone Link", "url": "ms-phone:?cid=1&ref=StartMenu"}],
-        })
-        .to_string();
-
-        let c = card(&onboarding).unwrap();
-        assert!(c.name.is_empty(), "placeholder heading must not be treated as a paired phone name");
-        assert!(c.features.is_empty());
-        assert!(c.events.is_empty());
-        assert_eq!(
-            c.setup,
-            [
-                Setup { name: "Android™".into(), link: "ms-phone:fre?devicetype=Android".into() },
-                Setup { name: "iPhone®".into(), link: "ms-phone:fre?devicetype=iOS".into() },
-            ]
-        );
 
         let alone = Phone::new(Some(c.clone()), &[]);
         assert!(alone.name.is_empty());

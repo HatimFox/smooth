@@ -145,6 +145,9 @@ pub const IDLE_SLEEP_MS: u64 = 120_000;
 /// Shorter late-night idle threshold (45 seconds) so the companion nods off sooner after 11 PM when idle.
 pub const LATE_NIGHT_IDLE_SLEEP_MS: u64 = 45_000;
 
+/// Recent mouse or keyboard activity threshold (5 seconds) that automatically wakes a sleeping companion.
+pub const WAKE_ACTIVITY_MS: u64 = 5_000;
+
 /// Cooldown after which repeated pokes reset back to a calm greeting.
 pub const POKE_COOLDOWN_MS: u64 = 4_500;
 
@@ -386,6 +389,16 @@ impl Companion {
         self.target_gaze = (0.0, 0.0);
         self.gaze = (0.0, 0.0);
         self.start_blink(false);
+    }
+
+    /// Wakes a sleeping companion automatically when recent mouse or keyboard activity is detected anywhere on the PC.
+    /// Returns `true` only on the transition from asleep to awake.
+    pub fn wake_on_activity(&mut self, idle_ms: u64, baseline: Mood) -> bool {
+        if !self.is_sleeping() || idle_ms >= WAKE_ACTIVITY_MS {
+            return false;
+        }
+        self.wake_up(baseline);
+        true
     }
 
     /// Whether the companion is sleeping or in a strong interactive state that passive pulses should not overwrite.
@@ -1348,6 +1361,27 @@ mod tests {
         assert!(c.blink_step > 0);
         c.look_at(0.7, -0.2);
         assert_eq!(c.target_gaze, (0.7, -0.2));
+    }
+
+    #[test]
+    fn sleeping_companion_wakes_automatically_when_user_returns_to_pc() {
+        let mut c = Companion::default();
+        assert_eq!(c.decide_pulse(IDLE_SLEEP_MS, true, true, false), Pulse::Doze);
+        assert!(c.is_sleeping());
+
+        // Still away: stays asleep.
+        assert!(!c.wake_on_activity(IDLE_SLEEP_MS + 2000, Mood::Calm));
+        assert!(!c.wake_on_activity(WAKE_ACTIVITY_MS, Mood::Calm));
+        assert!(c.is_sleeping());
+
+        // User moves mouse or types anywhere on the PC: wakes up with a blink.
+        assert!(c.wake_on_activity(400, Mood::Calm));
+        assert!(!c.is_sleeping());
+        assert_eq!(c.mood, Mood::Calm);
+        assert!(c.blink_step > 0);
+
+        // Calling again while already awake is a no-op.
+        assert!(!c.wake_on_activity(100, Mood::Calm));
     }
 
     #[test]

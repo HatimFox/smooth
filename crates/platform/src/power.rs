@@ -148,6 +148,8 @@ pub struct Screen {
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
     Refresh,
+    /// Lightweight check of the built-in laptop panel after Windows shows its OSD bubble.
+    CheckPanel,
     Set(isize, f32),
     SetAll(f32),
 }
@@ -428,20 +430,22 @@ fn write_level(m: isize, own: Option<isize>, v: f32, cached: Option<(u32, u32)>)
     (own == Some(m)).then(|| panel(Some(v))).flatten().map(|_| None).or_else(|| hdr(m, Some(v)).map(|_| None)).or_else(|| external_write(m, v, cached).map(Some))
 }
 
-pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
+pub fn brightness(post: Post<Vec<Screen>>, panel_post: Post<(Option<isize>, f32)>) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     crate::util::thread("brightness", move || {
         let mut screens: Vec<Screen> = vec![];
         let mut bounds: HashMap<isize, (u32, u32)> = HashMap::new();
+        let mut last_panel: Option<f32> = panel(None);
         let mut report = false;
         let own = |all: &[crate::util::Monitor]| own_panel(all, built_in_names().as_deref());
         let mut next = rx.recv().ok();
         while let Some(first) = next {
             // A dragged slider sends many values; only the last one for each screen matters.
-            let (mut look, mut set_all, mut set) = (false, None::<f32>, vec![]);
+            let (mut look, mut check_panel, mut set_all, mut set) = (false, false, None::<f32>, vec![]);
             for c in std::iter::once(first).chain(rx.try_iter()) {
                 match c {
                     Cmd::Refresh => look = true,
+                    Cmd::CheckPanel => check_panel = true,
                     Cmd::SetAll(v) => {
                         set.clear();
                         set_all = Some(v.clamp(0.0, 1.0));
@@ -472,10 +476,33 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
                 bounds.clear();
                 for (id, name, res) in found {
                     if let Some((level, b)) = res {
+                        if mine == Some(id) {
+                            last_panel = Some(level);
+                        }
                         screens.push(Screen { monitor: id, name, level });
                         if let Some(b) = b {
                             bounds.insert(id, b);
                         }
+                    }
+                }
+            }
+            if check_panel && set_all.is_none() && set.is_empty() {
+                let mut now = panel(None);
+                // Some ACPI drivers show the Explorer bubble slightly before updating \\.\LCD.
+                if now.is_some() && last_panel.is_some_and(|prev| (prev - now.unwrap()).abs() <= 0.004) {
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    now = panel(None);
+                }
+                if let Some(v) = now {
+                    if last_panel.is_none_or(|prev| (prev - v).abs() > 0.004) {
+                        last_panel = Some(v);
+                        let mine = own(&crate::util::monitors());
+                        if let Some(m) = mine {
+                            if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
+                                s.level = v;
+                            }
+                        }
+                        panel_post((mine, v));
                     }
                 }
             }
@@ -502,6 +529,9 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
                 for (m, v, res) in results {
                     match res {
                         Some(b) => {
+                            if mine == Some(m) {
+                                last_panel = Some(v);
+                            }
                             if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
                                 s.level = v;
                             }

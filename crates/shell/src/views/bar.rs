@@ -823,6 +823,20 @@ fn pill(f: &mut Flow, st: &State) {
             f.sized(&percent(v), "100%", 13.0, 600, c.text);
             f.gap(16.0);
         }
+        Pill::Brightness => {
+            let v = st.brightness_level.clamp(0.0, 1.0);
+            f.gap(16.0);
+            f.icon(g::SUN, 16.0, c.text);
+            f.gap(12.0);
+            f.add(130.0, |ui, r| {
+                let b = rect(r.x, r.cy() - 3.0, r.w, 6.0);
+                ui.p.fill(b, 3.0, c.track);
+                ui.p.fill(rect(b.x, b.y, (b.w * v).max(if v > 0.0 { 6.0 } else { 0.0 }), b.h), 3.0, c.accent);
+            });
+            f.gap(12.0);
+            f.sized(&percent(v), "100%", 13.0, 600, c.text);
+            f.gap(16.0);
+        }
         Pill::Next(start, title) => {
             let min = (start - st.now + 59) / 60;
             f.gap(16.0);

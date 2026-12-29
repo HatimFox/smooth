@@ -29,6 +29,7 @@ pub enum Msg {
     Sound(os::audio::Sound),
     Net(os::net::Net),
     Screens(Vec<os::power::Screen>),
+    PanelBrightness((Option<isize>, f32)),
     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
     Projection(Option<smooth_core::controls::Projection>, usize),
     InUse(os::privacy::InUse),

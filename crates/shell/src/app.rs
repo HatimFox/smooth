@@ -313,7 +313,7 @@ impl App {
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
-            light: power::brightness(link.post(Msg::Screens)),
+            light: power::brightness(link.post(Msg::Screens), link.post(Msg::PanelBrightness)),
             power: power::schemes(link.post(Msg::Schemes)),
             stats: jobs::stats(&link),
             clips: jobs::clips(&link),
@@ -583,7 +583,7 @@ impl App {
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.lang_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [self.st.volume_until, self.st.brightness_until, self.st.lang_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -671,6 +671,12 @@ impl App {
                     }
                 }
                 self.shot_expires();
+                if self.st.volume_until.is_some_and(|t| t <= now) {
+                    self.st.volume_until = None;
+                }
+                if self.st.brightness_until.is_some_and(|t| t <= now) {
+                    self.st.brightness_until = None;
+                }
                 if self.st.lang_until.is_some_and(|t| t <= now) {
                     self.st.lang_until = None;
                 }
@@ -695,6 +701,7 @@ impl App {
             Tick::Look => {
                 self.look_around();
                 self.refresh_input_lang();
+                self.companion_wake_if_active();
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover_again(),
@@ -1099,7 +1106,7 @@ impl App {
                     st.sound = s;
                     self.dirty |= topic::SOUND;
                     if turned && self.bubble.1.volume(Instant::now()) {
-                        self.instead_of_bubble();
+                        self.instead_of_bubble(smooth_core::bubble::Kind::Volume);
                     }
                 }
             }
@@ -1118,6 +1125,21 @@ impl App {
                     }
                     st.screens = v;
                     self.dirty |= topic::SOUND;
+                }
+            }
+            Msg::PanelBrightness((monitor, level)) => {
+                if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+                    st.brightness_level = level;
+                    if let Some(m) = monitor {
+                        if let Some(s) = st.screens.iter_mut().find(|s| s.monitor == m) {
+                            s.level = level;
+                        }
+                    } else if st.screens.len() == 1 {
+                        st.screens[0].level = level;
+                    }
+                    if self.bubble.1.brightness(Instant::now()) {
+                        self.instead_of_bubble(smooth_core::bubble::Kind::Brightness);
+                    }
                 }
             }
             Msg::Schemes((mode, plans)) => {
@@ -1156,8 +1178,13 @@ impl App {
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Bubble(h)) => {
                 self.bubble.0 = h;
-                if self.bubble.1.window(Instant::now()) {
-                    self.instead_of_bubble();
+                if let Some(kind) = self.bubble.1.window(Instant::now()) {
+                    self.instead_of_bubble(kind);
+                    if kind == smooth_core::bubble::Kind::Brightness && keys::VOLUME.load(Relaxed) {
+                        let _ = self.to.light.send(power::Cmd::CheckPanel);
+                    }
+                } else if keys::VOLUME.load(Relaxed) {
+                    let _ = self.to.light.send(power::Cmd::CheckPanel);
                 }
             }
             Msg::Windows(wins::Change::Taskbar) => {
@@ -1550,12 +1577,14 @@ impl App {
         self.look_around();
     }
 
-    /// Something other than the keys has changed the volume, and Windows is about to say so.
-    fn instead_of_bubble(&mut self) {
-        // Whoever leaves the volume keys to Windows wants its bubble, and in a game nothing of ours is in the way.
-        if keys::VOLUME.load(Relaxed) && !self.game {
+    /// Something other than our own controls changed the volume or laptop brightness, and Windows is about to show its bubble.
+    fn instead_of_bubble(&mut self, kind: smooth_core::bubble::Kind) {
+        if keys::VOLUME.load(Relaxed) {
             wins::hide_bubble(self.bubble.0);
-            self.volume_shown();
+            match kind {
+                smooth_core::bubble::Kind::Volume => self.volume_shown(),
+                smooth_core::bubble::Kind::Brightness => self.brightness_shown(self.st.brightness_level),
+            }
         }
     }
     fn take_keys(&self) {
@@ -1566,14 +1595,15 @@ impl App {
         keys::WIN.store(on && g.win_key, Relaxed);
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
-        keys::VOLUME.store(on && g.media_keys, Relaxed);
+        let media = !self.run.trial && g.media_keys;
+        keys::VOLUME.store(media, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let companion = self.st.cfg.bar.order.contains(&Island::Companion);
         keys::COMPANION.store(on && g.win_key && companion, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) {
+        if win_only || alt_tab || media || on && (g.win_key || clips) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -1840,7 +1870,10 @@ impl App {
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now);
-        st.volume_until.is_some_and(|t| t > now) || st.lang_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
+        st.volume_until.is_some_and(|t| t > now)
+            || st.brightness_until.is_some_and(|t| t > now)
+            || st.lang_until.is_some_and(|t| t > now)
+            || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -3311,12 +3344,15 @@ impl App {
         }
         let Some((_, surf)) = self.screens.get(screen).and_then(|s| s.bar.iter().find(|b| b.0 == Island::Companion)) else { return };
         if self.st.companion.is_sleeping() {
-            // Stay genuinely asleep for distant mouse motion; wake up cleanly only if hovered directly.
-            if !surf.rect.contains(x, y) {
+            if !surf.rect.contains(x, y) && util::idle_ms() >= smooth_core::companion::WAKE_ACTIVITY_MS {
                 return;
             }
             let base = self.companion_baseline();
             self.st.companion.wake_up(base);
+            if self.st.cfg.companion.follow_mouse {
+                let (gx, gy) = smooth_core::companion::gaze_towards(x, y, surf.rect.cx(), surf.rect.cy());
+                self.st.companion.look_at(gx, gy);
+            }
             self.companion_ensure_pulse();
             self.dirty |= topic::COMPANION;
             self.after(Tick::CompanionAnim, 45);
@@ -3334,6 +3370,29 @@ impl App {
         if !self.waiting(Tick::CompanionAnim) {
             self.after(Tick::CompanionAnim, 36);
         }
+    }
+
+    /// Wakes a sleeping companion automatically as soon as the user returns to the PC (mouse or keyboard input),
+    /// glancing gently toward the cursor without requiring a manual hover or click.
+    fn companion_wake_if_active(&mut self) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.visible || self.game || !self.st.companion.is_sleeping() {
+            return;
+        }
+        let base = self.companion_baseline();
+        if !self.st.companion.wake_on_activity(util::idle_ms(), base) {
+            return;
+        }
+        if self.st.cfg.companion.follow_mouse {
+            let (cx, cy) = util::cursor();
+            if let Some((s, r)) = self.screens.iter().find_map(|s| s.bar.iter().find(|b| b.0 == Island::Companion).map(|b| (s, b.1.rect))) {
+                let (px, py) = s.desktop_point(cx, cy);
+                let (gx, gy) = smooth_core::companion::gaze_towards(px, py, r.cx(), r.cy());
+                self.st.companion.look_at(gx, gy);
+            }
+        }
+        self.companion_ensure_pulse();
+        self.dirty |= topic::COMPANION;
+        self.after(Tick::CompanionAnim, 45);
     }
 
     fn companion_pulse(&mut self) {
