@@ -3,6 +3,25 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.0
+
+### New
+
+- **AI Companion**: an animated desktop companion on the primary bar with Vector-style eyes, autonomous reactions, weather and music moods, auto-sleep when idle, auto-wake on return, and a built-in offline assistant/agent (0% idle CPU) plus optional Ollama, Gemini, and OpenAI-compatible AI providers.
+- **Phone island**: optional Phone Link & Bluetooth island (`Settings → Bar → Islands → Phone`) showing battery ring, waiting phone notifications, quick shortcuts, drag-and-drop file sharing via Windows Share UI, and Android/iPhone pairing buttons when no phone is linked yet.
+- **Virtual desktops**: dedicated desktops switcher button with live previews, creating/closing desktops, and wheel scrolling.
+- **Multi-monitor brightness & laptop OSD**: unified brightness slider across all connected monitors with per-monitor expansion, scroll-wheel support on sliders, a custom brightness pill for laptop keyboard shortcuts, and custom volume/brightness pills in full-screen games too.
+- **Customizable Quick Settings**: customize all 4 main tiles and 8 quick-action shortcuts (including Copy text OCR, Record video, Colour picker, Emoji, Pen menu, and Touch keyboard), plus optional bar tray icons.
+- **Upgraded Wi-Fi panel**: shows connected security, band, channel, and link speed; supports multiple Wi-Fi adapters, WPA3/WPA2/WPA/WEP/OWE/Enterprise, safe Disconnect, two-step Forget confirmation, and a show/hide password toggle.
+
+### Better
+
+- Dragging files or items over taskbar apps, previews, or desktops now spring-loads them so you can drop straight into any window.
+- The **Show desktop** button stays pinned to whichever outer corner of the bar (far right or far left) you place it on, even when adding new islands.
+- Start menu displays your Windows account picture and chosen display name, and the pill shows the active input language when switching.
+- Fixed fog weather icon rendering, Java app icon background framing, Night Light status sync, and full-screen game Start menu handoff.
+- Auto-updates now follow `HatimFox/smooth` releases.
+
 ## 0.6.0
 
 ### New

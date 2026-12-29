@@ -157,6 +157,26 @@ pub const WEATHER_COOLDOWN_PULSES: u8 = 48;
 /// Cooldown after a notification alert glance so rapid chat bursts do not spam the yellow `!` sticker.
 pub const ALERT_COOLDOWN_MS: u64 = 8_000;
 
+/// Cooldown between ambient action reactions so rapid UI clicks never spam animations.
+pub const ACTION_COOLDOWN_MS: u64 = 3_500;
+
+/// Category of an operation performed by the user or by the Companion agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    /// Opening or launching an app or tool.
+    Launch,
+    /// Closing/ending an app, window, or clearing items.
+    Close,
+    /// Creating or capturing something (screenshot, OCR, colour pick, new desktop, to-do, pin).
+    Create,
+    /// Changing a system or taskbar setting (theme, wallpaper, desktop switch, Wi-Fi, Night Light, undo).
+    System,
+    /// Starting a focus session or timer.
+    Focus,
+    /// Finishing a command executed directly by the Companion agent.
+    AgentTask,
+}
+
 /// Quiet stretch after which the next notification always catches the companion's attention.
 pub const ALERT_QUIET_MS: u64 = 45_000;
 
@@ -311,6 +331,9 @@ pub struct Companion {
     last_alert_ms: u64,
     has_danced: bool,
     last_dance_ms: u64,
+    has_acted: bool,
+    last_action_ms: u64,
+    last_action_style: u8,
     seed: u32,
 }
 
@@ -346,6 +369,9 @@ impl Default for Companion {
             last_alert_ms: 0,
             has_danced: false,
             last_dance_ms: 0,
+            has_acted: false,
+            last_action_ms: 0,
+            last_action_style: 0,
             seed: 0x5EED_CAFE,
         }
     }
@@ -789,6 +815,130 @@ impl Companion {
             self.sticker = None;
             1150
         }
+    }
+
+    /// Organic, varied reaction to any user or Companion-agent operation.
+    /// For realism, not every operation triggers a reaction; when it does, it varies across styles
+    /// without repeating the same reaction twice in a row and respects an ambient cooldown.
+    pub fn on_action(&mut self, kind: ActionKind, now_ms: u64, gaze: (f32, f32), stickers: bool) -> Option<u64> {
+        let direct = matches!(kind, ActionKind::AgentTask | ActionKind::Focus);
+        if kind != ActionKind::AgentTask
+            && (self.dragging || self.thinking || self.dance_step > 0 || self.weather_step > 0 || self.speak_step > 0 || matches!(self.mood, Mood::Annoyed | Mood::Angry | Mood::Held | Mood::Dizzy))
+        {
+            return None;
+        }
+        if !direct && self.has_acted && now_ms.saturating_sub(self.last_action_ms) < ACTION_COOLDOWN_MS {
+            return None;
+        }
+        if kind == ActionKind::AgentTask {
+            self.thinking = false;
+            self.think_step = 0;
+        }
+        self.has_acted = true;
+        self.last_action_ms = now_ms;
+
+        let chance = match kind {
+            ActionKind::Launch => 65,
+            ActionKind::Create => 65,
+            ActionKind::Close => 50,
+            ActionKind::System => 45,
+            ActionKind::Focus => 85,
+            ActionKind::AgentTask => 80,
+        };
+        if (self.next_rand() % 100) >= chance {
+            // Intentionally stay calm sometimes for realism.
+            if matches!(kind, ActionKind::AgentTask | ActionKind::Launch | ActionKind::Focus) && self.is_sleeping() {
+                self.wake_up(Mood::Calm);
+            } else if kind == ActionKind::AgentTask {
+                self.asleep = false;
+                self.mood = Mood::Calm;
+                self.sticker = None;
+                self.start_blink(false);
+            }
+            return None;
+        }
+
+        let pool: &[u8] = match kind {
+            ActionKind::Launch => &[1, 2, 3, 4, 6],
+            ActionKind::Close => &[3, 5, 6, 1, 10],
+            ActionKind::Create => &[1, 2, 3, 4, 7],
+            ActionKind::System => &[2, 5, 6, 3, 1],
+            ActionKind::Focus => &[9, 9, 2, 6],
+            ActionKind::AgentTask => &[7, 3, 4, 8, 2, 1, 6],
+        };
+        let mut style = pool[(self.next_rand() as usize) % pool.len()];
+        if style == self.last_action_style && pool.len() > 1 {
+            style = pool[(self.next_rand() as usize) % pool.len()];
+        }
+        self.last_action_style = style;
+
+        self.asleep = false;
+        self.blink_step = 0;
+        self.shiver_step = 0;
+        self.idle_anim_step = 0;
+        self.speak_step = 0;
+        self.target_gaze = (gaze.0.clamp(-1.0, 1.0), gaze.1.clamp(-1.0, 1.0));
+        let pop = |s: &mut Self, pct: u32, st: Sticker| (stickers && (s.next_rand() % 100) < pct).then_some(st);
+        let reset = match style {
+            1 => {
+                self.mood = Mood::Happy;
+                self.idle_anim_step = 18;
+                self.sticker = pop(self, 70, Sticker::Sparkle);
+                1800
+            }
+            2 => {
+                self.mood = Mood::Curious;
+                self.sticker = pop(self, 55, Sticker::Idea);
+                1600
+            }
+            3 => {
+                self.mood = Mood::Wink;
+                self.sticker = pop(self, 50, Sticker::Sparkle);
+                1450
+            }
+            4 => {
+                self.mood = Mood::Giggle;
+                self.idle_anim_step = 24;
+                self.sticker = pop(self, 30, Sticker::Heart);
+                1700
+            }
+            5 => {
+                self.mood = Mood::Scan;
+                self.idle_anim_step = 26;
+                self.sticker = None;
+                1650
+            }
+            6 => {
+                self.mood = Mood::Calm;
+                self.start_blink(true);
+                self.sticker = None;
+                1100
+            }
+            7 => {
+                self.mood = Mood::Happy;
+                self.idle_anim_step = 18;
+                self.sticker = pop(self, 65, Sticker::Heart);
+                1900
+            }
+            8 => {
+                self.mood = Mood::Speaking;
+                self.speak_step = 22;
+                self.sticker = pop(self, 50, Sticker::Sparkle);
+                1750
+            }
+            9 => {
+                self.mood = Mood::Focus;
+                self.target_gaze = (0.0, 0.0);
+                self.sticker = pop(self, 75, Sticker::Focus);
+                2400
+            }
+            _ => {
+                self.mood = Mood::Surprised;
+                self.sticker = None;
+                1150
+            }
+        };
+        Some(reset)
     }
 
     /// Optionally dances when music starts or changes track — respecting cooldown and probability
@@ -1382,6 +1532,47 @@ mod tests {
 
         // Calling again while already awake is a no-op.
         assert!(!c.wake_on_activity(100, Mood::Calm));
+    }
+
+    #[test]
+    fn actions_trigger_organic_varied_reactions_or_stay_calm() {
+        let mut c = Companion::default();
+        let mut reacted = 0usize;
+        let mut skipped = 0usize;
+        let mut moods = std::collections::HashSet::new();
+
+        for i in 0..40u64 {
+            let kind = match i % 5 {
+                0 => ActionKind::Launch,
+                1 => ActionKind::Close,
+                2 => ActionKind::Create,
+                3 => ActionKind::System,
+                _ => ActionKind::AgentTask,
+            };
+            c.speak_step = 0;
+            c.idle_anim_step = 0;
+            if c.on_action(kind, (i + 1) * (ACTION_COOLDOWN_MS + 100), (0.3, -0.35), true).is_some() {
+                reacted += 1;
+                moods.insert(format!("{:?}", c.mood));
+            } else {
+                skipped += 1;
+            }
+        }
+        assert!(reacted > 10, "actions should often elicit reactions, got {reacted}");
+        assert!(skipped > 0, "for realism, some actions should intentionally not trigger a reaction");
+        assert!(moods.len() >= 4, "reactions across actions should be varied, saw {moods:?}");
+
+        // Ambient actions inside cooldown are suppressed so rapid clicks never spam.
+        let now = 500_000;
+        let _ = c.on_action(ActionKind::Launch, now, (0.0, -0.3), true);
+        assert!(c.on_action(ActionKind::System, now + 400, (0.0, -0.3), true).is_none());
+
+        // AgentTask clears thinking even when it chooses to stay calm.
+        c.thinking = true;
+        c.think_step = 10;
+        let _ = c.on_action(ActionKind::AgentTask, now + 500, (0.0, -0.2), true);
+        assert!(!c.thinking);
+        assert_eq!(c.think_step, 0);
     }
 
     #[test]

@@ -25,6 +25,62 @@ pub struct At {
     pub y: f32,
 }
 
+/// Maps interactive Smooth operations to organic Companion reaction categories.
+fn companion_action_kind(a: &Act) -> Option<smooth_core::companion::ActionKind> {
+    use smooth_core::companion::ActionKind;
+    match a {
+        Act::Launch(_) | Act::Admin(_) | Act::NewWindow(_) | Act::OpenEmoji | Act::OpenPenMenu | Act::ToggleTouchKeyboard | Act::Reveal(_) => Some(ActionKind::Launch),
+        Act::Url(u) => Some(if u.starts_with("ms-screenclip:") { ActionKind::Create } else { ActionKind::Launch }),
+        Act::CloseApp(_)
+        | Act::EndTask(_)
+        | Act::EndProcess(_)
+        | Act::CloseWindow(_)
+        | Act::DesktopClose(_)
+        | Act::NotesClear
+        | Act::StashClear
+        | Act::StashDelete(_)
+        | Act::TodoDelete(_)
+        | Act::EventDelete(_)
+        | Act::Uninstall(_) => Some(ActionKind::Close),
+        Act::DesktopNew
+        | Act::Pin(_)
+        | Act::StartPin(_, true)
+        | Act::TodoDone(_)
+        | Act::ColorPicker
+        | Act::CopyText
+        | Act::RecordVideo
+        | Act::CopyCode
+        | Act::Copy(_)
+        | Act::StashCopy(_)
+        | Act::StashPin(_)
+        | Act::Paste(_)
+        | Act::Edit(_) => Some(ActionKind::Create),
+        Act::DesktopSwitch(_)
+        | Act::ShowDesktop
+        | Act::NightLight
+        | Act::Wallpaper(_)
+        | Act::Wifi(_)
+        | Act::Bluetooth(_)
+        | Act::Hotspot(_)
+        | Act::NearbySharing
+        | Act::Project(_)
+        | Act::Mode(_)
+        | Act::Plan(_)
+        | Act::Mute
+        | Act::NextInputLanguage
+        | Act::SetInputLanguage(_)
+        | Act::Unpin(_)
+        | Act::StartPin(_, false)
+        | Act::Set(_)
+        | Act::Connect(_, _)
+        | Act::Disconnect
+        | Act::ForgetWifi(_)
+        | Act::CompanionUndo => Some(ActionKind::System),
+        Act::Focus | Act::Timer(_) => Some(ActionKind::Focus),
+        _ => None,
+    }
+}
+
 impl App {
     pub fn show_desktop(&mut self) {
         self.close(false);
@@ -33,6 +89,7 @@ impl App {
         }
     }
     pub fn act(&mut self, a: Act, at: At) {
+        let reaction = companion_action_kind(&a);
         // A menu is gone once something was chosen from it.
         if at.slot == Slot::Menu {
             self.close_menu();
@@ -204,7 +261,6 @@ impl App {
             Act::Timer(s) => self.timer(s, false),
             Act::Focus => {
                 self.timer(self.st.cfg.home.focus_minutes * 60, true);
-                self.companion_react(smooth_core::companion::Mood::Focus, Some(smooth_core::companion::Sticker::Focus), 2600);
             }
             Act::TimerPause => {
                 if let Some(t) = &mut self.st.timer {
@@ -641,6 +697,9 @@ impl App {
                 }
             }),
         }
+        if let Some(kind) = reaction {
+            self.companion_action(kind);
+        }
     }
 
     fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
@@ -688,6 +747,7 @@ impl App {
         self.expect();
         self.close(false);
         self.starts(&id);
+        self.companion_action(smooth_core::companion::ActionKind::Launch);
         util::thread("launch", move || {
             apps::launch(&id, admin);
         });

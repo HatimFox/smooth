@@ -2984,6 +2984,8 @@ impl App {
         self.st.pending_app_choices = reply.choices.clone();
 
         let at = crate::acts::At { monitor: self.st.main, slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
+        let did_action = !reply.actions.is_empty();
+        let did_focus = reply.actions.iter().any(|a| matches!(a, AgentAction::FocusTimer(_)));
         let mut cleared = false;
         let mut launch_app: Option<String> = None;
         let mut open_url: Option<String> = None;
@@ -2996,9 +2998,7 @@ impl App {
                 AgentAction::BarAllScreens(on) => self.set(move |c| c.bar.all_screens = on),
                 AgentAction::BarIsland { island, show } => self.set(move |c| {
                     if show {
-                        if !c.bar.order.contains(&island) {
-                            c.bar.order.push(island);
-                        }
+                        c.bar.add_island(island);
                     } else if !island.fixed() {
                         c.bar.order.retain(|i| *i != island);
                     }
@@ -3016,7 +3016,6 @@ impl App {
                 AgentAction::NightLight => self.act(Act::NightLight, at),
                 AgentAction::FocusTimer(mins) => {
                     self.timer(mins * 60, true);
-                    self.companion_react(smooth_core::companion::Mood::Focus, Some(smooth_core::companion::Sticker::Focus), 2600);
                 }
                 AgentAction::CountdownTimer(mins) => self.timer(mins * 60, false),
                 AgentAction::StopTimer => self.act(Act::TimerStop, at),
@@ -3089,12 +3088,18 @@ impl App {
             self.unsaved.chat = true;
             self.after(Tick::Save, 500);
         }
-        let reset_ms = self.st.companion.finish_thinking(true, self.st.cfg.companion.stickers);
-        self.companion_ensure_pulse();
+        if did_focus {
+            self.companion_action(smooth_core::companion::ActionKind::Focus);
+        } else if did_action {
+            self.companion_action(smooth_core::companion::ActionKind::AgentTask);
+        } else {
+            let reset_ms = self.st.companion.finish_thinking(true, self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
         self.reveal = true;
         self.dirty |= topic::COMPANION | topic::VIEW;
-        self.after(Tick::CompanionAnim, 45);
-        self.later(Tick::CompanionReset, reset_ms);
 
         // Launch the app/tool AFTER recording the reply so the confirmation persists cleanly in chat.
         if let Some(id) = launch_app {
@@ -3214,6 +3219,35 @@ impl App {
         self.dirty |= topic::COMPANION;
         self.after(Tick::CompanionAnim, 45);
         self.later(Tick::CompanionReset, reset_ms);
+    }
+
+    pub fn companion_action(&mut self, kind: smooth_core::companion::ActionKind) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions || !self.visible || self.game {
+            return;
+        }
+        let (cx, cy) = util::cursor();
+        let gy = if self.st.cfg.bar.edge == Edge::Bottom { -0.30 } else { 0.30 };
+        let gaze = self
+            .screens
+            .iter()
+            .find_map(|s| s.bar.iter().find(|b| b.0 == Island::Companion).map(|b| (s, b.1.rect)))
+            .map(|(s, r)| {
+                let (px, _) = s.desktop_point(cx, cy);
+                let (gx, _) = smooth_core::companion::gaze_towards(px, r.cy(), r.cx(), r.cy());
+                (gx * 0.72, gy)
+            })
+            .unwrap_or((0.0, gy));
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        if let Some(reset_ms) = self.st.companion.on_action(kind, now_ms, gaze, self.st.cfg.companion.stickers) {
+            self.companion_ensure_pulse();
+            self.dirty |= topic::COMPANION;
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        } else if matches!(kind, smooth_core::companion::ActionKind::AgentTask) {
+            self.companion_ensure_pulse();
+            self.dirty |= topic::COMPANION;
+            self.after(Tick::CompanionAnim, 45);
+        }
     }
 
     pub fn companion_drag_start(&mut self, x: f32) {

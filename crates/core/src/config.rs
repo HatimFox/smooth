@@ -321,6 +321,35 @@ pub struct Bar {
 }
 
 impl Bar {
+    /// Adds an optional island to the bar while keeping `ShowDesktop` pinned at its outer edge.
+    pub fn add_island(&mut self, i: Island) {
+        if self.order.contains(&i) {
+            return;
+        }
+        if i != Island::ShowDesktop && self.order.last() == Some(&Island::ShowDesktop) {
+            let at = self.order.len() - 1;
+            self.order.insert(at, i);
+        } else {
+            self.order.push(i);
+        }
+    }
+
+    /// Keeps `ShowDesktop` pinned to whichever outer edge of the bar (far left or far right) it sits on.
+    pub fn pin_show_desktop_to_edge(&mut self) {
+        let Some(pos) = self.order.iter().position(|i| *i == Island::ShowDesktop) else { return };
+        let last = self.order.len() - 1;
+        if pos == 0 || pos == last {
+            return;
+        }
+        let mid = self.order.iter().position(|i| *i == Island::Pill).unwrap_or(self.order.len() / 2);
+        self.order.remove(pos);
+        if pos < mid {
+            self.order.insert(0, Island::ShowDesktop);
+        } else {
+            self.order.push(Island::ShowDesktop);
+        }
+    }
+
     pub fn toggle_tray_pin(&mut self, key: &str) {
         if self.tray_pins.iter().any(|k| k == key) {
             self.tray_pins.retain(|k| k != key);
@@ -689,6 +718,7 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
+        self.bar.pin_show_desktop_to_edge();
         self.bar.repair_quick_tiles();
         self.bar.repair_quick_shortcuts();
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
@@ -889,6 +919,36 @@ mod tests {
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert_eq!(saved.companion, c.companion);
         assert!(saved.bar.order.contains(&Island::Companion));
+    }
+
+    #[test]
+    fn show_desktop_stays_pinned_at_outer_edge_when_adding_islands() {
+        let mut c = Config::default();
+        c.bar.add_island(Island::ShowDesktop);
+        assert_eq!(c.bar.order.last(), Some(&Island::ShowDesktop));
+
+        // Adding new islands never pushes ShowDesktop into the middle.
+        c.bar.add_island(Island::ScreenTime);
+        c.bar.add_island(Island::Phone);
+        c.repair();
+        assert_eq!(c.bar.order.last(), Some(&Island::ShowDesktop));
+        assert!(c.bar.order.contains(&Island::ScreenTime));
+        assert!(c.bar.order.contains(&Island::Phone));
+
+        // If ShowDesktop was on the right half in an older config, repair moves it back to the far right.
+        c.bar.order.push(Island::Wallpaper);
+        c.repair();
+        assert_eq!(c.bar.order.last(), Some(&Island::ShowDesktop));
+
+        // When moved to the left half, ShowDesktop snaps to the far left and stays there as islands are added.
+        c.bar.order.retain(|i| *i != Island::ShowDesktop);
+        c.bar.order.insert(1, Island::ShowDesktop);
+        c.repair();
+        assert_eq!(c.bar.order.first(), Some(&Island::ShowDesktop));
+        c.bar.add_island(Island::Github);
+        c.repair();
+        assert_eq!(c.bar.order.first(), Some(&Island::ShowDesktop));
+        assert_eq!(c.bar.order.last(), Some(&Island::Github));
     }
 
     #[test]

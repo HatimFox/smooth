@@ -40,13 +40,30 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    // At the end of the row, the button for the desktop goes to the corner, where Windows has its own. The rest stays in the middle.
-    let corner = items.pop_if(|i| i.kind == Island::ShowDesktop).map(|i| Placed { kind: i.kind, x: (ctx.w - MARGIN - i.w).floor(), w: i.w });
+    // At either end of the row, the Show Desktop button goes to that corner (far left or far right). The rest stays in the middle.
+    let corner_left = items.first().is_some_and(|i| i.kind == Island::ShowDesktop);
+    let corner = if corner_left {
+        let i = items.remove(0);
+        Some(Placed { kind: i.kind, x: MARGIN, w: i.w })
+    } else {
+        items.pop_if(|i| i.kind == Island::ShowDesktop).map(|i| Placed { kind: i.kind, x: (ctx.w - MARGIN - i.w).floor(), w: i.w })
+    };
     let mut placed = row(&items, ctx.w, GAP);
+    let fits_corner = |placed: &[Placed<Island>], c: &Placed<Island>| {
+        if corner_left {
+            placed.first().is_none_or(|p| c.x + c.w + GAP <= p.x)
+        } else {
+            placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x)
+        }
+    };
     let corner = corner.filter(|c| {
-        let room = placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x);
+        let room = fits_corner(&placed, c);
         if !room {
-            items.push(Item { kind: c.kind, w: c.w });
+            if corner_left {
+                items.insert(0, Item { kind: c.kind, w: c.w });
+            } else {
+                items.push(Item { kind: c.kind, w: c.w });
+            }
             placed = row(&items, ctx.w, GAP);
         }
         room
@@ -62,7 +79,13 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         placed = grow(&placed, i, s.0, hold, ctx.w, GAP, MARGIN);
     }
     // Like everything next to a panel, it leaves when there is no room for both.
-    placed.extend(corner.filter(|c| placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x)));
+    if let Some(c) = corner.filter(|c| fits_corner(&placed, c)) {
+        if corner_left {
+            placed.insert(0, c);
+        } else {
+            placed.push(c);
+        }
+    }
     let bottom = st.cfg.bar.edge == Edge::Bottom;
     let line = if bottom { ctx.h - MARGIN - bar::PILL_H / 2.0 } else { MARGIN + bar::PILL_H / 2.0 };
     let place = |p: Placed<Island>| {
@@ -216,10 +239,13 @@ mod tests {
             let v = islands(&st, &sh, &mut ctx, Some((Island::Pill, (w, 500.0))));
             assert_eq!(v.iter().any(|(i, _)| *i == Island::ShowDesktop), stays);
         }
-        // Anywhere else, and without room to stand apart, it is one of the row.
+        // At the left end it goes to the far-left corner too, leaving the rest centred.
         st.cfg.bar.order.rotate_right(1);
-        let v = islands(&st, &sh, &mut ctx, None);
-        assert_eq!((v[0].0, v[0].1.right() + GAP), (Island::ShowDesktop, v[1].1.x));
+        let mut left = islands(&st, &sh, &mut ctx, None);
+        let (li, lr) = left.remove(0);
+        assert_eq!((li, lr.x, lr.w, lr.h), (Island::ShowDesktop, MARGIN, bar::H, bar::H));
+        assert_eq!(left, before, "the others do not make room for it on the left either");
+        // Without room to stand apart, it joins the row seamlessly.
         st.cfg.bar.order.rotate_left(1);
         let w = before.last().unwrap().1.right() - before[0].1.x + 2.0 * MARGIN + GAP + bar::H;
         let v = islands(&st, &sh, &mut screen(w, 864.0).0, None);
