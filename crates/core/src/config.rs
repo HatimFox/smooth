@@ -545,6 +545,14 @@ pub struct CompanionCfg {
     pub system_prompt: String,
     /// Save non-error companion chat history locally in `chat.json` across restarts.
     pub save_history: bool,
+    /// Float the companion pill and its chat window freely anywhere above the screen.
+    pub floating: bool,
+    /// Saved logical position of the floating companion pill (`< 0.0` uses the default corner).
+    pub float_x: f32,
+    pub float_y: f32,
+    /// Optional saved logical position of the floating companion chat window.
+    pub panel_x: Option<f32>,
+    pub panel_y: Option<f32>,
 }
 
 impl Default for CompanionCfg {
@@ -560,6 +568,11 @@ impl Default for CompanionCfg {
             api_key: String::new(),
             system_prompt: String::new(),
             save_history: true,
+            floating: false,
+            float_x: -1.0,
+            float_y: -1.0,
+            panel_x: None,
+            panel_y: None,
         }
     }
 }
@@ -747,6 +760,15 @@ impl Config {
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         crate::store::write_atomic(path, text.as_bytes())
     }
+    /// Validates and parses an imported `settings.toml` text, rejecting empty or non-TOML files so
+    /// a corrupt import cannot overwrite the user's configuration.
+    pub fn import(text: &str) -> Option<Config> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        text.parse::<toml::Table>().ok()?;
+        Some(Config::parse(text))
+    }
 }
 
 #[cfg(test)]
@@ -922,6 +944,11 @@ mod tests {
         c.companion.system_prompt = "Reply briefly.".into();
         c.companion.save_history = false;
         c.companion.stickers = false;
+        c.companion.floating = true;
+        c.companion.float_x = 420.0;
+        c.companion.float_y = 180.0;
+        c.companion.panel_x = Some(300.0);
+        c.companion.panel_y = Some(240.0);
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert_eq!(saved.companion, c.companion);
         assert!(saved.bar.order.contains(&Island::Companion));
@@ -980,5 +1007,19 @@ mod tests {
         c.bar.order.push(Island::Phone);
         assert!(c.reads_notifications());
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn import_validates_toml_and_round_trips() {
+        assert_eq!(Config::import(""), None);
+        assert_eq!(Config::import("   \n  "), None);
+        assert_eq!(Config::import("not valid toml = ["), None);
+        let mut c = Config::default();
+        c.look.bar_style = BarStyle::Dock;
+        c.general.week_starts_monday = true;
+        let text = toml::to_string_pretty(&c).unwrap();
+        let imported = Config::import(&text).unwrap();
+        assert_eq!(imported.look.bar_style, BarStyle::Dock);
+        assert!(imported.general.week_starts_monday);
     }
 }

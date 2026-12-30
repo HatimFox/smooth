@@ -215,6 +215,9 @@ fn rows(l: &mut List, p: Page) {
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides the bar in full-screen games. Win and Alt+Tab follow your shortcut settings"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+            l.section(tr("Backup"));
+            l.button(tr("Export settings"), tr("Save a copy of your settings to a file"), tr("Export"), Act::ExportSettings);
+            l.button(tr("Import settings"), tr("Restore settings from a saved file"), tr("Import"), Act::ImportSettings);
         }
         Page::Look => {
             l.section(tr("Glass"));
@@ -273,6 +276,13 @@ fn rows(l: &mut List, p: Page) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
             }
             l.section(tr("Companion"));
+            l.toggle(tr("Float on screen"), tr("Keep the companion and its chat window floating anywhere on screen"), cfg.companion.floating, |c| {
+                c.companion.floating ^= true;
+                if !c.companion.floating {
+                    c.companion.panel_x = None;
+                    c.companion.panel_y = None;
+                }
+            });
             l.pick(
                 tr("Eye style"),
                 "",

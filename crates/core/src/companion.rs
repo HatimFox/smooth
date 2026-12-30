@@ -1,5 +1,6 @@
 //! Pure state machine, eye-gaze kinematics, blinking, poke escalation, drag/shake physics, and weather reactions for the taskbar AI Companion.
 use crate::feeds::{Sky, Weather};
+use crate::{rect, Rect};
 
 /// Live weather condition that drives occasional animated companion reactions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub enum Mood {
     Scan,
     Yawn,
     NodOff,
+    Celebrate,
     Weather(WeatherMood),
 }
 
@@ -45,6 +47,7 @@ pub enum Mood {
 pub enum Sticker {
     Heart,
     Sparkle,
+    Party,
     Music,
     Sleep,
     Focus,
@@ -261,6 +264,53 @@ pub fn notification_gaze(companion_cx: f32, target_cx: f32, pill_above: bool) ->
     (gx, gy)
 }
 
+/// Computes the clamped logical rectangle for the floating companion pill on a screen of size `screen_w` × `screen_h`.
+/// Negative `saved_x`/`saved_y` selects a default spot near the bottom-right corner above the taskbar.
+pub fn floating_pill_rect(screen_w: f32, screen_h: f32, pill_w: f32, pill_h: f32, saved_x: f32, saved_y: f32, margin: f32) -> Rect {
+    let max_x = (screen_w - pill_w - margin).max(margin);
+    let max_y = (screen_h - pill_h - margin).max(margin);
+    let (x, y) = if saved_x < 0.0 || saved_y < 0.0 {
+        ((screen_w - pill_w - 28.0).clamp(margin, max_x), (screen_h - pill_h - 84.0).clamp(margin, max_y))
+    } else {
+        (saved_x.clamp(margin, max_x), saved_y.clamp(margin, max_y))
+    };
+    rect(x.round(), y.round(), pill_w, pill_h)
+}
+
+/// Computes the clamped logical rectangle for the floating companion chat window.
+/// Uses `saved` when the user has dragged the chat window; otherwise anchors cleanly near `anchor`.
+pub fn floating_panel_rect(screen_w: f32, screen_h: f32, panel_w: f32, panel_h: f32, anchor: Rect, saved: Option<(f32, f32)>, margin: f32) -> Rect {
+    let w = panel_w.min((screen_w - margin * 2.0).max(1.0));
+    let h = panel_h.min((screen_h - margin * 2.0).max(1.0));
+    let max_x = (screen_w - w - margin).max(margin);
+    let max_y = (screen_h - h - margin).max(margin);
+    if let Some((px, py)) = saved {
+        return rect(px.clamp(margin, max_x).round(), py.clamp(margin, max_y).round(), w, h);
+    }
+    let gap = 12.0;
+    let x = (anchor.cx() - w / 2.0).clamp(margin, max_x);
+    let above_y = anchor.y - h - gap;
+    let below_y = anchor.bottom() + gap;
+    let y = if above_y >= margin {
+        above_y
+    } else if below_y + h <= screen_h - margin {
+        below_y
+    } else {
+        (anchor.cy() - h / 2.0).clamp(margin, max_y)
+    };
+    rect(x.round(), y.round(), w, h)
+}
+
+/// Places a floating reaction sticker above `anchor`, flipping smoothly below `anchor` when near the top edge.
+pub fn sticker_rect(screen_w: f32, screen_h: f32, anchor: Rect, w: f32, h: f32, gap: f32, margin: f32) -> Rect {
+    let max_x = (screen_w - w - margin).max(margin);
+    let max_y = (screen_h - h - margin).max(margin);
+    let x = (anchor.cx() - w / 2.0).clamp(margin, max_x);
+    let above = anchor.y - h - gap;
+    let y = if above >= margin { above } else { (anchor.bottom() + gap).clamp(margin, max_y) };
+    rect(x.round(), y.round(), w, h)
+}
+
 /// Computes normalized eye gaze `[-1.0, 1.0]` from the companion centre toward the cursor.
 pub fn gaze_towards(cursor_x: f32, cursor_y: f32, eye_cx: f32, eye_cy: f32) -> (f32, f32) {
     let dx = cursor_x - eye_cx;
@@ -437,7 +487,10 @@ impl Companion {
             || self.speak_step > 0
             || self.idle_anim_step > 0
             || self.sticker == Some(Sticker::Alert)
-            || matches!(self.mood, Mood::Annoyed | Mood::Angry | Mood::Held | Mood::Dizzy | Mood::Thinking | Mood::Speaking | Mood::Giggle | Mood::Scan | Mood::Yawn | Mood::NodOff | Mood::Weather(_))
+            || matches!(
+                self.mood,
+                Mood::Annoyed | Mood::Angry | Mood::Held | Mood::Dizzy | Mood::Thinking | Mood::Speaking | Mood::Giggle | Mood::Scan | Mood::Yawn | Mood::NodOff | Mood::Celebrate | Mood::Weather(_)
+            )
     }
 
     /// Organic delay until the next low-frequency autonomous behaviour tick:
@@ -464,6 +517,19 @@ impl Companion {
         self.asleep = false;
         if self.weather_cooldown > 0 {
             self.weather_cooldown -= 1;
+        }
+        // Stay calm and non-distracting while a Focus / Pomodoro session is running.
+        if self.mood == Mood::Focus {
+            let roll = self.next_rand() % 100;
+            return if roll < 58 {
+                Pulse::Blink
+            } else if roll < 76 {
+                Pulse::DoubleBlink
+            } else if roll < 90 && follow_mouse {
+                Pulse::GlanceCursor
+            } else {
+                Pulse::LookAround(0.0, 0.0)
+            };
         }
         let roll = self.next_rand() % 100;
         if has_weather && reactions && self.weather_cooldown == 0 && roll < 8 {
@@ -1114,6 +1180,41 @@ impl Companion {
         self.sticker = Some(Sticker::Alert);
         self.target_gaze = (gaze.0.clamp(-1.0, 1.0), gaze.1.clamp(-1.0, 1.0));
         Some(2600)
+    }
+
+    /// Enters calm Focus / Pomodoro mode with a brief focus sticker. Returns sticker clear delay in ms.
+    pub fn start_focus(&mut self, stickers: bool) -> u64 {
+        self.asleep = false;
+        self.blink_step = 0;
+        self.shiver_step = 0;
+        self.dizzy_step = 0;
+        self.dance_step = 0;
+        self.weather_step = 0;
+        self.idle_anim_step = 0;
+        self.mood = Mood::Focus;
+        self.target_gaze = (0.0, 0.0);
+        self.sticker = stickers.then_some(Sticker::Focus);
+        2600
+    }
+
+    /// Celebrates when a Focus session or countdown timer finishes. Returns the reset delay in ms.
+    pub fn on_timer_done(&mut self, focus: bool, stickers: bool) -> u64 {
+        self.asleep = false;
+        self.blink_step = 0;
+        self.shiver_step = 0;
+        self.dizzy_step = 0;
+        self.dance_step = 0;
+        self.weather_step = 0;
+        self.mood = Mood::Celebrate;
+        self.idle_anim_step = if focus { 48 } else { 36 };
+        self.target_gaze = (0.0, -0.12);
+        self.gaze = (0.0, 0.0);
+        self.sticker = stickers.then_some(if focus { Sticker::Party } else { Sticker::Sparkle });
+        if focus {
+            3600
+        } else {
+            2800
+        }
     }
 
     /// Triggers a transient contextual reaction (e.g. music started, notification arrived, text copied).
@@ -1771,5 +1872,60 @@ mod tests {
         inter.on_poke(1_000, true);
         assert_eq!(inter.idle_anim_step, 0);
         assert_eq!(inter.mood, Mood::Happy);
+    }
+
+    #[test]
+    fn focus_stays_calm_and_celebrates_when_timer_finishes() {
+        let mut c = Companion::default();
+        let ms = c.start_focus(true);
+        assert!(ms >= 2000);
+        assert_eq!(c.mood, Mood::Focus);
+        assert_eq!(c.sticker, Some(Sticker::Focus));
+
+        // While in Focus mode, autonomous pulses stay calm (only blinks / quiet glances).
+        for _ in 0..100 {
+            let p = c.decide_pulse(0, true, true, true);
+            assert!(matches!(p, Pulse::Blink | Pulse::DoubleBlink | Pulse::GlanceCursor | Pulse::LookAround(_, _)), "unexpected distracting pulse {p:?} during focus");
+        }
+
+        // Finishing a Focus session triggers the Party celebration and settles in finite frames.
+        let reset = c.on_timer_done(true, true);
+        assert!(reset >= 3000);
+        assert_eq!(c.mood, Mood::Celebrate);
+        assert_eq!(c.sticker, Some(Sticker::Party));
+        assert!(c.is_busy());
+        let mut frames = 0;
+        while c.advance_frame() {
+            frames += 1;
+            assert!(frames <= 64, "celebration animation must settle finitely");
+        }
+        assert_eq!(c.idle_anim_step, 0);
+    }
+
+    #[test]
+    fn floating_pill_panel_and_sticker_stay_within_screen_bounds() {
+        // Default negative coordinates place the pill cleanly near bottom-right.
+        let def = floating_pill_rect(1920.0, 1080.0, 58.0, 40.0, -1.0, -1.0, 10.0);
+        assert!(def.x > 1700.0 && def.right() <= 1910.0 && def.y > 900.0 && def.bottom() <= 1070.0);
+
+        // Out-of-bounds coordinates clamp inside the margin.
+        let clamped = floating_pill_rect(1920.0, 1080.0, 58.0, 40.0, -50.0, 5000.0, 10.0);
+        assert!(clamped.x >= 10.0 && clamped.bottom() <= 1070.0);
+        let moved = floating_pill_rect(1920.0, 1080.0, 58.0, 40.0, 2000.0, 2.0, 10.0);
+        assert_eq!((moved.x, moved.y), (1852.0, 10.0));
+
+        // Panel opens above a low anchor, below a top anchor, and respects saved custom position.
+        let above = floating_panel_rect(1920.0, 1080.0, 436.0, 496.0, def, None, 10.0);
+        assert!(above.bottom() < def.y);
+        let below = floating_panel_rect(1920.0, 1080.0, 436.0, 496.0, moved, None, 10.0);
+        assert!(below.y > moved.bottom());
+        let saved = floating_panel_rect(1920.0, 1080.0, 436.0, 496.0, def, Some((100.0, 120.0)), 10.0);
+        assert_eq!((saved.x, saved.y), (100.0, 120.0));
+
+        // Sticker flips below the pill when the pill sits at the top edge of the screen.
+        let st_top = sticker_rect(1920.0, 1080.0, moved, 40.0, 28.0, 8.0, 8.0);
+        assert!(st_top.y >= moved.bottom());
+        let st_bot = sticker_rect(1920.0, 1080.0, def, 40.0, 28.0, 8.0, 8.0);
+        assert!(st_bot.bottom() <= def.y);
     }
 }

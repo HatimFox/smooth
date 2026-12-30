@@ -279,6 +279,8 @@ pub fn draw_island(ui: &mut Ui, r: Rect) {
         Mood::Sleepy => None,
         Mood::Drowsy | Mood::Yawn | Mood::NodOff => Some(top.alpha(if dark { 0.04 } else { 0.03 })),
         Mood::Giggle => Some(top.mix(Color::WHITE, 0.16).alpha(if dark { 0.12 } else { 0.08 })),
+        Mood::Celebrate => Some((if dark { rgb(0xfbbf24) } else { rgb(0xf59e0b) }).alpha(if dark { 0.15 } else { 0.10 })),
+        Mood::Focus => Some(ui.c.accent.alpha(if dark { 0.11 } else { 0.07 })),
         Mood::Annoyed => Some((if dark { rgb(0xffb340) } else { rgb(0xd97706) }).alpha(if dark { 0.10 } else { 0.06 })),
         Mood::Angry => Some((if dark { rgb(0xff453a) } else { rgb(0xdc2626) }).alpha(if dark { 0.14 } else { 0.09 })),
         Mood::Dizzy => Some(top.alpha(if dark { 0.11 } else { 0.07 })),
@@ -410,7 +412,23 @@ pub fn draw_island(ui: &mut Ui, r: Rect) {
             draw_robot_eye(ui, (lx, cy), ls, closure, (top, bot));
             draw_robot_eye(ui, (rx, cy), rs, closure, (top, bot));
         }
+        Mood::Celebrate => {
+            let u = 1.0 - (comp.idle_anim_step as f32) / 48.0;
+            let bounce = -((u * std::f32::consts::PI * 4.0).sin().abs()) * 3.0;
+            let sway = (u * std::f32::consts::TAU * 2.0).sin() * 1.4;
+            let gold = if dark { rgb(0xfde047) } else { rgb(0xd97706) };
+            let bright = top.mix(gold, 0.45);
+            draw_happy_arcs(ui, (r.cx() - 8.6 + sway, r.cy() + bounce), (r.cx() + 8.6 + sway, r.cy() + bounce), bright);
+            // Tiny rising celebration sparkles around the eyes.
+            let rise = (u * 10.0) % 10.0;
+            let alpha = (1.0 - rise / 10.0).clamp(0.15, 0.9);
+            ui.p.circle(r.cx() - 18.0, r.cy() + 2.0 - rise, 1.5, gold.alpha(alpha));
+            ui.p.circle(r.cx() + 18.5, r.cy() + 3.0 - ((rise + 5.0) % 10.0), 1.4, (if dark { rgb(0xf472b6) } else { rgb(0xdb2777) }).alpha(alpha));
+        }
         Mood::Focus => {
+            // Calm, steady narrowed focus eyes framed by a subtle sleek visor bridge.
+            let visor = (if dark { top.mix(Color::WHITE, 0.30) } else { bot }).alpha(if dark { 0.50 } else { 0.42 });
+            ui.p.line(lx + 6.4, cy + 0.2, rx - 6.4, cy + 0.2, 1.6, visor);
             draw_robot_eye(ui, (lx, cy + 0.6), (13.4, 7.6), closure, (top, bot));
             draw_robot_eye(ui, (rx, cy + 0.6), (13.4, 7.6), closure, (top, bot));
         }
@@ -523,6 +541,21 @@ pub fn draw_sticker(ui: &mut Ui, sticker: Sticker) {
             ui.p.circle(cx - 1.5, cy + 0.5, 2.3, Color::WHITE.alpha(0.85));
             ui.p.ellipse(cx + 7.2, cy - 4.8, 1.0, 3.6, gold.alpha(0.85));
             ui.p.ellipse(cx + 7.2, cy - 4.8, 3.6, 1.0, gold.alpha(0.85));
+        }
+        Sticker::Party => {
+            let gold = if dark { rgb(0xfde047) } else { rgb(0xd97706) };
+            let pink = if dark { rgb(0xf472b6) } else { rgb(0xdb2777) };
+            let cyan = if dark { rgb(0x38bdf8) } else { rgb(0x0284c7) };
+            let mint = if dark { rgb(0x34d399) } else { rgb(0x059669) };
+            // Mini celebration cone + starburst confetti.
+            ui.p.line(cx - 6.8, cy + 6.4, cx - 2.0, cy - 1.2, 3.2, gold);
+            ui.p.line(cx - 6.8, cy + 6.4, cx + 1.0, cy + 2.2, 3.2, gold);
+            ui.p.circle(cx - 2.8, cy + 2.8, 2.4, gold);
+            ui.p.line(cx + 0.6, cy - 2.0, cx + 4.8, cy - 6.2, 1.8, pink);
+            ui.p.line(cx + 2.4, cy + 0.6, cx + 7.6, cy - 1.0, 1.8, cyan);
+            ui.p.circle(cx - 0.6, cy - 6.4, 1.7, mint);
+            ui.p.circle(cx + 6.8, cy + 3.8, 1.6, pink);
+            ui.p.circle(cx + 7.2, cy - 5.2, 1.5, gold);
         }
         Sticker::Music => {
             let col = if dark { ui.c.accent.mix(Color::WHITE, 0.22) } else { ui.c.accent };
@@ -682,6 +715,16 @@ pub fn draw_panel(ui: &mut Ui) {
 
     ui.icon_button(head.cut_right(32.0).center(30.0, 30.0), g::CLOSE, tr("Close"), Act::Close);
     ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
+    let floating = st.cfg.companion.floating;
+    let float_tip = if floating { tr("Dock to bar") } else { tr("Float on screen") };
+    let float_act = Act::Set(std::rc::Rc::new(move |c| {
+        c.companion.floating = !floating;
+        if floating {
+            c.companion.panel_x = None;
+            c.companion.panel_y = None;
+        }
+    }));
+    ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), if floating { g::UNPIN } else { g::PIN }, float_tip, float_act);
     if !st.chat.is_empty() || st.chat_busy {
         ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), g::DELETE, tr("Clear chat"), Act::CompanionClear);
     }

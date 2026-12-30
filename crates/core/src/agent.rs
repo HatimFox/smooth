@@ -7,7 +7,7 @@
 //! 2. A **TF-IDF + cosine similarity** retrieval engine over a built-in bilingual Smooth
 //!    Knowledge Base, plus instant math evaluation (`crate::calc`) and personalized greetings.
 use crate::ai_chat::is_mostly_arabic;
-use crate::config::{CompanionStyle, Config, Edge, Hide, Island, Theme};
+use crate::config::{BarStyle, CompanionStyle, Config, Edge, Hide, Island, Theme};
 use crate::knowledge::KB;
 use std::collections::HashMap;
 
@@ -40,6 +40,7 @@ pub enum AgentPage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentAction {
     BarEdge(Edge),
+    BarStyle(BarStyle),
     BarHide(Hide),
     BarIconSize(f32),
     BarFloatingPanels(bool),
@@ -72,6 +73,7 @@ pub enum AgentAction {
     CompanionStyle(CompanionStyle),
     CompanionStickers(bool),
     CompanionFollowMouse(bool),
+    CompanionFloating(bool),
     ClearChat,
 }
 
@@ -81,6 +83,7 @@ impl AgentAction {
         matches!(
             self,
             AgentAction::BarEdge(_)
+                | AgentAction::BarStyle(_)
                 | AgentAction::BarHide(_)
                 | AgentAction::BarIconSize(_)
                 | AgentAction::BarFloatingPanels(_)
@@ -95,6 +98,7 @@ impl AgentAction {
                 | AgentAction::CompanionStyle(_)
                 | AgentAction::CompanionStickers(_)
                 | AgentAction::CompanionFollowMouse(_)
+                | AgentAction::CompanionFloating(_)
         )
     }
 }
@@ -367,7 +371,62 @@ fn is_question(norm: &str) -> bool {
     STARTERS.iter().any(|s| norm.starts_with(s))
 }
 
+/// Parses timed reminders like `"remind me in 15 minutes"`, `"remind me in 20 min to stretch"`,
+/// `"ذكرني بعد 15 دقيقة"`, `"ذكرني بعد 15 دقيقة بشرب الماء"`, or `"ذكرني بعد ساعتين"`.
+/// Returns `(minutes, optional_todo_text)`.
+fn parse_timed_reminder(raw: &str) -> Option<(i64, Option<String>)> {
+    let trimmed = raw.trim();
+    let n = normalize(trimmed);
+    let has_trigger = has_any(&n, &["remind me", "reminder", "ذكرني", "تذكير", "نبهني"]);
+    if !has_trigger {
+        return None;
+    }
+    let has_after = has_any(&n, &[" in ", " after ", "بعد "]);
+    let has_unit = has_any(&n, &["min", "minute", "minutes", "hour", "hours", "hr", "hrs", "دقيق", "دقايق", "ساع"]);
+    if !has_after && !has_unit {
+        return None;
+    }
+    let is_hours = has_any(&n, &["hour", "hours", "hr", "hrs", "ساعه", "ساعات", "ساعتين"]);
+    let mins = if n.contains("ساعتين") || n.contains("two hours") {
+        120
+    } else if n.contains("نصف ساعه") || n.contains("نص ساعه") || n.contains("half an hour") || n.contains("half hour") {
+        30
+    } else if let Some(num) = first_number(&n) {
+        if is_hours {
+            num.saturating_mul(60)
+        } else {
+            num
+        }
+    } else if is_hours && has_any(&n, &["an hour", "a hour", "ساعه"]) {
+        60
+    } else {
+        return None;
+    };
+    let mins = mins.clamp(1, 240);
+
+    // Extract optional reminder note after the time expression.
+    let note = {
+        let lower = trimmed.to_lowercase();
+        let en_note = [" to ", " about ", " that ", ": "].iter().filter_map(|sep| lower.find(sep).map(|idx| trimmed[idx + sep.len()..].trim())).find(|s| !s.is_empty()).map(str::to_string);
+        en_note.or_else(|| {
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            let unit_idx = words.iter().position(|w| {
+                let wn = normalize(w);
+                matches!(wn.as_str(), "دقيقه" | "دقائق" | "دقايق" | "ساعه" | "ساعات" | "ساعتين" | "min" | "mins" | "minute" | "minutes" | "hr" | "hrs" | "hour" | "hours")
+            })?;
+            let rest = words[unit_idx + 1..].join(" ");
+            let rest = rest.trim_matches([':', '：', '-', ' ', '،', ',']);
+            let rest = rest.strip_prefix("بأن ").or_else(|| rest.strip_prefix("بان ")).or_else(|| rest.strip_prefix("أن ")).or_else(|| rest.strip_prefix("ان ")).unwrap_or(rest).trim();
+            (!rest.is_empty()).then(|| rest.to_string())
+        })
+    };
+    Some((mins, note))
+}
+
 fn parse_todo_text(raw: &str) -> Option<String> {
+    if parse_timed_reminder(raw).is_some() {
+        return None;
+    }
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
     for prefix in ["todo:", "add todo:", "add todo ", "add task:", "add task ", "remind me to ", "remind me "] {
@@ -380,7 +439,7 @@ fn parse_todo_text(raw: &str) -> Option<String> {
         }
     }
     let norm = normalize(trimmed);
-    for ar_prefix in ["اضف مهمه ", "اضافة مهمه ", "مهمه ", "ذكرني ب ", "ذكرني "] {
+    for ar_prefix in ["اضف مهمه ", "اضافة مهمه ", "سجل مهمه ", "مهمه ", "ذكرني ب ", "ذكرني "] {
         if norm.starts_with(ar_prefix) {
             let count = ar_prefix.split_whitespace().count();
             let rest: Vec<&str> = trimmed.split_whitespace().skip(count).collect();
@@ -394,8 +453,8 @@ fn parse_todo_text(raw: &str) -> Option<String> {
 }
 
 fn split_clauses(raw: &str) -> Vec<&str> {
-    // Keep explicit To-Do items intact so "todo: buy milk and bread" stays one task.
-    if parse_todo_text(raw).is_some() {
+    // Keep explicit To-Do items and timed reminders intact so "remind me in 15 min to buy milk and bread" stays one clause.
+    if parse_timed_reminder(raw).is_some() || parse_todo_text(raw).is_some() {
         return vec![raw.trim()];
     }
     let mut parts = vec![raw.trim()];
@@ -428,7 +487,21 @@ fn parse_single_clause(raw: &str, cfg: &Config, ar: bool) -> Option<(AgentAction
     let want_off = has_any(&n, &["off", "disable", "hide", "remove", "stop", "never", "ايقاف", "اوقف", "عطل", "اخف", "اخفي", "اخفاء", "ازل", "ازاله", "الغاء", "بدون", "لا "]);
     let want_on = has_any(&n, &["on", "enable", "show", "add", "start", "open", "فعل", "تفعيل", "شغل", "تشغيل", "اظهر", "اظهار", "اضف", "افتح", "ابدا"]);
 
-    // 1. Taskbar position (top / bottom).
+    // 1. Taskbar style (Islands / Dock / Full) & position (top / bottom).
+    let bar_word = has_any(&n, &["bar", "taskbar", "الشريط", "شريط", "المهام", "شكل", "نمط", "وضع", "style", "mode"]);
+    if bar_word && has_any(&n, &["dock", "macos", "دوك", "قطعه واحده", "موحد"]) {
+        let msg = if ar { "تم تحويل شريط المهام إلى وضع Dock." } else { "Switched the taskbar to Dock style." };
+        return Some((AgentAction::BarStyle(BarStyle::Dock), msg.into()));
+    }
+    if bar_word && has_any(&n, &["full", "windows 11", "كامل", "عرض كامل", "ممتد"]) && !has_any(&n, &["fullscreen", "full screen", "ملء الشاشه", "لعبه", "game"]) {
+        let msg = if ar { "تم تحويل شريط المهام إلى الوضع الكامل (Full)." } else { "Switched the taskbar to Full bar style." };
+        return Some((AgentAction::BarStyle(BarStyle::Full), msg.into()));
+    }
+    if bar_word && has_any(&n, &["islands", "island style", "جزر", "الجزر"]) && !has_any(&n, &["hide", "remove", "add", "show", "اخف", "ازل", "اضف", "اظهر"]) {
+        let msg = if ar { "تم تحويل شريط المهام إلى وضع الجزر (Islands)." } else { "Switched the taskbar to Islands style." };
+        return Some((AgentAction::BarStyle(BarStyle::Islands), msg.into()));
+    }
+
     if has_any(&n, &["bar", "taskbar", "الشريط", "شريط"]) {
         if has_any(&n, &["top", "up", "اعلي", "فوق"]) {
             let msg = if ar { "تم نقل شريط المهام إلى الأعلى." } else { "Moved the taskbar to the top." };
@@ -703,6 +776,21 @@ fn parse_single_clause(raw: &str, cfg: &Config, ar: bool) -> Option<(AgentAction
     }
 
     // 10. Companion self-settings.
+    if has_any(&n, &["companion", "robot", "الروبوت", "المساعد", "الرفيق"]) {
+        if has_any(&n, &["dock", "return", "back to bar", "put back", "ارجع", "اعد", "للشريط", "في الشريط"]) || (want_off && has_any(&n, &["float", "floating", "عائم", "عوم"]))
+        {
+            let msg = if ar { "تمت إعادة الروبوت إلى شريط المهام." } else { "Docked the companion back to the taskbar." };
+            return Some((AgentAction::CompanionFloating(false), msg.into()));
+        }
+        if has_any(&n, &["float", "floating", "عائم", "عوم", "فوق الشاشه", "حرا"]) {
+            let msg = if ar {
+                "تم تفعيل الروبوت العائم! يمكنك الآن سحبه هو ونافذته بحرية في أي مكان على الشاشة."
+            } else {
+                "Enabled floating companion! You can now drag both the companion and its chat window anywhere on screen."
+            };
+            return Some((AgentAction::CompanionFloating(true), msg.into()));
+        }
+    }
     if has_any(&n, &["sticker", "stickers", "ملصق", "الملصق", "ستيكر"]) && (want_on || want_off) {
         let on = !want_off;
         let msg = if ar {
@@ -802,6 +890,20 @@ pub fn try_execute_command(input: &str, cfg: &Config) -> Option<AgentReply> {
     let mut actions = vec![];
     let mut lines = vec![];
     for clause in split_clauses(trimmed) {
+        if let Some((mins, note)) = parse_timed_reminder(clause) {
+            actions.push(AgentAction::CountdownTimer(mins));
+            if let Some(task) = note {
+                actions.push(AgentAction::AddTodo(task.clone()));
+                lines.push(if ar {
+                    format!("تم ضبط مؤقت لمدة {mins} دقيقة وإضافة التذكير في Home: {task}")
+                } else {
+                    format!("Started a {mins}-minute timer and added reminder to Home: {task}")
+                });
+            } else {
+                lines.push(if ar { format!("تم ضبط تذكير (مؤقت) لمدة {mins} دقيقة.") } else { format!("Started a {mins}-minute reminder timer.") });
+            }
+            continue;
+        }
         if let Some((act, summary)) = parse_single_clause(clause, cfg, ar) {
             actions.push(act);
             lines.push(summary);
@@ -1706,140 +1808,6 @@ fn tfidf_match(query_norm: &str) -> Option<(usize, f32)> {
     }
 
     best.filter(|&(_, score)| score >= 0.17)
-}
-
-fn fmt_num(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-6 && v.abs() < 1e15 {
-        format!("{:.0}", v)
-    } else {
-        format!("{:.2}", v).trim_end_matches('0').trim_end_matches('.').to_string()
-    }
-}
-
-fn canonical_unit(raw: &str) -> Option<&'static str> {
-    match raw {
-        "c" | "celsius" | "centigrade" | "سيليزيوس" | "مئويه" | "مئوي" => Some("c"),
-        "f" | "fahrenheit" | "فهرنهايت" => Some("f"),
-        "k" | "kelvin" | "كلفن" => Some("k"),
-        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" | "كم" | "كيلومتر" => Some("km"),
-        "mi" | "mile" | "miles" | "ميل" => Some("mi"),
-        "m" | "meter" | "meters" | "metre" | "metres" | "متر" => Some("m"),
-        "cm" | "centimeter" | "centimeters" | "سم" | "سنتيمتر" => Some("cm"),
-        "in" | "inch" | "inches" | "انش" | "بوصه" => Some("in"),
-        "ft" | "foot" | "feet" | "قدم" => Some("ft"),
-        "kg" | "kilogram" | "kilograms" | "كغ" | "كيلو" | "كيلوغرام" => Some("kg"),
-        "lb" | "lbs" | "pound" | "pounds" | "باوند" | "رطل" => Some("lb"),
-        "g" | "gram" | "grams" | "غرام" | "جرام" => Some("g"),
-        "l" | "liter" | "liters" | "litre" | "litres" | "لتر" => Some("l"),
-        "gal" | "gallon" | "gallons" | "غالون" => Some("gal"),
-        "kmh" | "kph" => Some("kmh"),
-        "mph" => Some("mph"),
-        "kb" | "kilobyte" | "kilobytes" | "كيلوبايت" => Some("kb"),
-        "mb" | "megabyte" | "megabytes" | "ميغا" | "ميغابايت" => Some("mb"),
-        "gb" | "gigabyte" | "gigabytes" | "غيغا" | "غيغابايت" | "جيجا" => Some("gb"),
-        "tb" | "terabyte" | "terabytes" | "تيرا" | "تيرابايت" => Some("tb"),
-        "h" | "hr" | "hrs" | "hour" | "hours" | "ساعه" | "ساعات" => Some("h"),
-        "min" | "mins" | "minute" | "minutes" | "دقيقه" | "دقايق" => Some("min"),
-        "day" | "days" | "يوم" | "ايام" => Some("day"),
-        _ => None,
-    }
-}
-
-/// Offline unit converter for temperature, distance, length, weight, and data sizes.
-fn try_unit_convert(raw: &str) -> Option<String> {
-    // Preserve decimal points and minus sign while normalizing Arabic digits and letter variants.
-    let mut clean = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '٠' | '۰' => clean.push('0'),
-            '١' | '۱' => clean.push('1'),
-            '٢' | '۲' => clean.push('2'),
-            '٣' | '۳' => clean.push('3'),
-            '٤' | '۴' => clean.push('4'),
-            '٥' | '۵' => clean.push('5'),
-            '٦' | '۶' => clean.push('6'),
-            '٧' | '۷' => clean.push('7'),
-            '٨' | '۸' => clean.push('8'),
-            '٩' | '۹' => clean.push('9'),
-            'أ' | 'إ' | 'آ' | 'ٱ' => clean.push('ا'),
-            'ة' => clean.push('ه'),
-            'ى' => clean.push('ي'),
-            '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{0640}' => {}
-            c if c.is_alphanumeric() || c == '.' || c == '-' => {
-                for lc in c.to_lowercase() {
-                    clean.push(lc);
-                }
-            }
-            _ => clean.push(' '),
-        }
-    }
-
-    // Split stuck number+unit tokens like "100c" or "10km" into ["100", "c"].
-    let mut parts: Vec<String> = vec![];
-    for tok in clean.split_whitespace() {
-        let split_at = tok.char_indices().skip(usize::from(tok.starts_with('-'))).find(|&(_, c)| !c.is_ascii_digit() && c != '.').map(|(i, _)| i);
-        if let Some(i) = split_at {
-            if i > usize::from(tok.starts_with('-')) {
-                parts.push(tok[..i].to_string());
-                parts.push(tok[i..].to_string());
-                continue;
-            }
-        }
-        parts.push(tok.to_string());
-    }
-
-    // Look for `<num> <from_unit> (to|in|into|الي) <to_unit>`.
-    for i in 0..parts.len() {
-        let Ok(val) = parts[i].parse::<f64>() else { continue };
-        let Some(from) = parts.get(i + 1).and_then(|u| canonical_unit(u)) else { continue };
-        let sep = parts.get(i + 2).map(String::as_str);
-        let to_idx = if matches!(sep, Some("to" | "in" | "into" | "الي")) { i + 3 } else { continue };
-        let Some(to) = parts.get(to_idx).and_then(|u| canonical_unit(u)) else { continue };
-        if from == to {
-            continue;
-        }
-        let converted = match (from, to) {
-            ("c", "f") => Some((val * 9.0 / 5.0 + 32.0, "°C", "°F")),
-            ("f", "c") => Some(((val - 32.0) * 5.0 / 9.0, "°F", "°C")),
-            ("c", "k") => Some((val + 273.15, "°C", " K")),
-            ("k", "c") => Some((val - 273.15, " K", "°C")),
-            ("km", "mi") => Some((val * 0.621371, " km", " mi")),
-            ("mi", "km") => Some((val / 0.621371, " mi", " km")),
-            ("kmh", "mph") => Some((val * 0.621371, " km/h", " mph")),
-            ("mph", "kmh") => Some((val / 0.621371, " mph", " km/h")),
-            ("km", "m") => Some((val * 1000.0, " km", " m")),
-            ("m", "km") => Some((val / 1000.0, " m", " km")),
-            ("m", "cm") => Some((val * 100.0, " m", " cm")),
-            ("cm", "m") => Some((val / 100.0, " cm", " m")),
-            ("m", "ft") => Some((val * 3.28084, " m", " ft")),
-            ("ft", "m") => Some((val / 3.28084, " ft", " m")),
-            ("cm", "in") => Some((val / 2.54, " cm", " in")),
-            ("in", "cm") => Some((val * 2.54, " in", " cm")),
-            ("cm", "ft") => Some((val / 30.48, " cm", " ft")),
-            ("ft", "cm") => Some((val * 30.48, " ft", " cm")),
-            ("kg", "lb") => Some((val * 2.20462, " kg", " lb")),
-            ("lb", "kg") => Some((val / 2.20462, " lb", " kg")),
-            ("kg", "g") => Some((val * 1000.0, " kg", " g")),
-            ("g", "kg") => Some((val / 1000.0, " g", " kg")),
-            ("l", "gal") => Some((val * 0.264172, " L", " gal")),
-            ("gal", "l") => Some((val / 0.264172, " gal", " L")),
-            ("mb", "kb") => Some((val * 1024.0, " MB", " KB")),
-            ("kb", "mb") => Some((val / 1024.0, " KB", " MB")),
-            ("gb", "mb") => Some((val * 1024.0, " GB", " MB")),
-            ("mb", "gb") => Some((val / 1024.0, " MB", " GB")),
-            ("tb", "gb") => Some((val * 1024.0, " TB", " GB")),
-            ("gb", "tb") => Some((val / 1024.0, " GB", " TB")),
-            ("h", "min") => Some((val * 60.0, " h", " min")),
-            ("min", "h") => Some((val / 60.0, " min", " h")),
-            ("day", "h") => Some((val * 24.0, " days", " h")),
-            ("h", "day") => Some((val / 24.0, " h", " days")),
-            _ => None,
-        };
-        if let Some((out, u1, u2)) = converted {
-            return Some(format!("{}{u1} = {}{u2}", fmt_num(val), fmt_num(out)));
-        }
-    }
-    None
 }
 
 fn pick<'a>(options: &'a [&'a str], turn: usize) -> &'a str {
@@ -3315,9 +3283,9 @@ pub fn answer_offline(input: &str, cfg: &Config, ctx: &AgentContext) -> AgentRep
         return finalize_memory(follow, &norm, ar);
     }
 
-    // 1. Offline unit conversion ("30 c to f", "10 km to miles", "70 kg to lb", "2 gb to mb"...).
-    if let Some(conv) = try_unit_convert(trimmed) {
-        return finalize_memory(AgentReply::plain(conv), &norm, ar);
+    // 1. Offline unit & colour conversion ("30 c to f", "100 km to mi", "#3b82f6", "rgb(59, 130, 246)").
+    if let Some(conv) = crate::convert::eval(trimmed) {
+        return finalize_memory(AgentReply::plain(conv.summary), &norm, ar);
     }
 
     // 2. Instant built-in calculator (reuses Smooth's own pure-Rust expression evaluator).
@@ -3759,5 +3727,44 @@ mod tests {
         let accept = answer_offline("نعم", &cfg, &next_ctx(1, &morn));
         assert_eq!(accept.actions, vec![AgentAction::FocusTimer(25)]);
         assert!(prefers_arabic(&accept.text));
+    }
+
+    #[test]
+    fn executes_bar_style_timed_reminders_and_color_conversions() {
+        let cfg = Config::default();
+
+        // Bar style commands (English & Arabic, undoable).
+        let dock = try_execute_command("switch taskbar to dock", &cfg).unwrap();
+        assert_eq!(dock.actions, vec![AgentAction::BarStyle(BarStyle::Dock)]);
+        assert!(dock.undoable);
+
+        let full = try_execute_command("حول الشريط إلى الوضع الكامل", &cfg).unwrap();
+        assert_eq!(full.actions, vec![AgentAction::BarStyle(BarStyle::Full)]);
+        assert!(full.undoable);
+
+        let islands = try_execute_command("bar style islands", &cfg).unwrap();
+        assert_eq!(islands.actions, vec![AgentAction::BarStyle(BarStyle::Islands)]);
+
+        // Timed reminders start CountdownTimer and optionally add a Home to-do.
+        let rem_ar = try_execute_command("ذكرني بعد 15 دقيقة بشرب الماء", &cfg).unwrap();
+        assert_eq!(rem_ar.actions, vec![AgentAction::CountdownTimer(15), AgentAction::AddTodo("بشرب الماء".into())]);
+
+        let rem_en = try_execute_command("remind me in 20 minutes", &cfg).unwrap();
+        assert_eq!(rem_en.actions, vec![AgentAction::CountdownTimer(20)]);
+
+        // Offline colour conversion inside Companion chat.
+        let hex = answer_offline("#3b82f6", &cfg, &sample_ctx(0));
+        assert!(hex.text.contains("rgb(59, 130, 246)"));
+        let rgb = answer_offline("rgb(59, 130, 246)", &cfg, &sample_ctx(1));
+        assert!(rgb.text.contains("#3B82F6"));
+
+        // Floating companion commands (English & Arabic, undoable).
+        let fl_en = try_execute_command("float companion on screen", &cfg).unwrap();
+        assert_eq!(fl_en.actions, vec![AgentAction::CompanionFloating(true)]);
+        assert!(fl_en.undoable);
+        let fl_ar = try_execute_command("اجعل الروبوت عائم فوق الشاشة", &cfg).unwrap();
+        assert_eq!(fl_ar.actions, vec![AgentAction::CompanionFloating(true)]);
+        let dock_ar = try_execute_command("ارجع الروبوت للشريط", &cfg).unwrap();
+        assert_eq!(dock_ar.actions, vec![AgentAction::CompanionFloating(false)]);
     }
 }

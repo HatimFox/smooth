@@ -116,6 +116,10 @@ pub struct Shown {
     pub picker: Option<Panel>,
     /// An island under the pointer while it is being dragged, and the pointer's place.
     pub held: Option<(Island, f32)>,
+    /// Live top-left position while dragging the floating companion pill across the screen.
+    pub float_pos: Option<(f32, f32)>,
+    /// Live top-left position while dragging the companion chat window across the screen.
+    pub panel_pos: Option<(f32, f32)>,
     pub cargo: Option<Cargo>,
 }
 
@@ -366,6 +370,12 @@ impl Overlay {
         let unseen = std::mem::take(&mut self.unseen);
         let shell_shape = layout::bar_shell(st, self.ctx, &places);
         self.dock_rect = shell_shape.filter(|_| !self.alone).map(|(r, rad, _)| (r, rad));
+        let floating_comp_here = st.cfg.companion.floating && st.cfg.bar.order.contains(&Island::Companion) && (st.main == 0 || self.m.id == st.main);
+        if floating_comp_here {
+            let (fx, fy) = shown.float_pos.unwrap_or((st.cfg.companion.float_x, st.cfg.companion.float_y));
+            let r = smooth_core::companion::floating_pill_rect(self.ctx.w, self.ctx.h, views::companion::W, views::bar::H, fx, fy, layout::MARGIN);
+            places.push((Island::Companion, r));
+        }
         match shell_shape {
             Some((r, rad, shadow)) => {
                 let fresh_dock = self.dock.is_none();
@@ -406,11 +416,13 @@ impl Overlay {
         let mut old = std::mem::take(&mut self.bar);
         for (i, r) in &places {
             let what = panel.as_ref().map(|p| &p.what).filter(|_| grown.is_some_and(|(owner, _)| owner == *i)).cloned().unwrap_or(What::Island(*i));
-            let own_shell = st.cfg.look.bar_style == BarStyle::Islands || (self.alone && *i == Island::Pill) || shown.held.is_some_and(|h| h.0 == *i) || !matches!(what, What::Island(_));
+            let floating_comp = *i == Island::Companion && st.cfg.companion.floating;
+            let own_shell =
+                st.cfg.look.bar_style == BarStyle::Islands || floating_comp || (self.alone && *i == Island::Pill) || shown.held.is_some_and(|h| h.0 == *i) || !matches!(what, What::Island(_));
             match old.iter().position(|b| b.0 == *i) {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
-                    let held = shown.held.is_some_and(|h| h.0 == *i);
+                    let held = shown.held.is_some_and(|h| h.0 == *i) || (floating_comp && shown.float_pos.is_some());
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
                     // Growing swings a little, going back does not.
                     let spring = match panel {
@@ -420,9 +432,9 @@ impl Overlay {
                     };
                     s.glass.set_shell(own_shell)?;
                     s.update(&cx, &what, *r, dirty, spring)?;
-                    if opens || held {
+                    if opens || held || floating_comp {
                         s.glass.lift(0.0, motion.feedback())?;
-                        // Panels lie above the other islands.
+                        // Panels and the floating companion lie above the other islands.
                         if let Some((_, c)) = self.carriers.iter().find(|c| c.0 == *i) {
                             self.bars.Children()?.Remove(&c.visual)?;
                             self.bars.Children()?.InsertAtTop(&c.visual)?;
@@ -434,11 +446,11 @@ impl Overlay {
                     self.bar.push((*i, s));
                 }
                 None => {
-                    let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
+                    let s = Surface::new(&cx, &self.style, size, &what, *r, if floating_comp { (0.5, 0.5) } else { edge })?;
                     s.glass.set_shell(own_shell)?;
                     let c = Carrier::new(&self.gfx, &s.glass)?;
                     self.bars.Children()?.InsertAtTop(&c.visual)?;
-                    if first || !self.side.shows(*i) {
+                    if first || !self.shows_island(st, *i) {
                         c.stow()?;
                         s.glass.show()?;
                     } else {
@@ -456,7 +468,7 @@ impl Overlay {
         }
 
         if first {
-            self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
+            self.carry(st, motion, None, |i| self.shows_island(st, i).then_some(true));
             if self.side == Side::Here && !self.alone {
                 self.carry_dock(st, motion, true);
             }
@@ -466,10 +478,16 @@ impl Overlay {
         // What floats: at most one popover, one sheet, one menu, one tooltip.
         let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet);
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
+        let comp_rect = places.iter().find(|i| i.0 == Island::Companion).map(|i| i.1);
         let rect_of = |p: &Panel| {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
+                What::Companion if st.cfg.companion.floating || shown.panel_pos.is_some() || st.cfg.companion.panel_x.is_some() => {
+                    let anchor = comp_rect.unwrap_or(p.from);
+                    let saved = shown.panel_pos.or_else(|| st.cfg.companion.panel_x.zip(st.cfg.companion.panel_y));
+                    smooth_core::companion::floating_panel_rect(cx.ctx.w, cx.ctx.h, s.0, s.1, anchor, saved, layout::MARGIN)
+                }
                 What::Menu(Menu::InputLanguage) => {
                     let x = (p.from.x - s.0).clamp(12.0, (cx.ctx.w - s.0 - 12.0).max(12.0));
                     let up = p.from.y - s.1;
@@ -479,12 +497,13 @@ impl Overlay {
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
-                What::Sticker(_) => layout::above(st, cx.ctx, p.from, s, 8.0),
+                What::Sticker(_) => smooth_core::companion::sticker_rect(cx.ctx.w, cx.ctx.h, p.from, s.0, s.1, 8.0, layout::MARGIN),
                 w if (st.cfg.bar.floating_panels || st.cfg.look.bar_style != BarStyle::Islands) && panel_owner(w).is_some() => layout::popover(st, cx.ctx, p.from, s),
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             }
         };
-        let sticker = if self.side == Side::Here && panel.is_none() && menu.is_none() && tip.is_none() && st.cfg.companion.stickers {
+        let sticker_ok = self.shows_island(st, Island::Companion) && (panel.is_none() || (st.cfg.companion.floating && panel.as_ref().is_some_and(|p| p.what == What::Companion)));
+        let sticker = if sticker_ok && menu.is_none() && tip.is_none() && st.cfg.companion.stickers {
             st.companion.sticker.and_then(|s| self.bar.iter().find(|b| b.0 == Island::Companion).map(|b| Panel { what: What::Sticker(s), monitor: self.m.id, from: b.1.rect }))
         } else {
             None
@@ -500,7 +519,7 @@ impl Overlay {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
-                    let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
+                    let jump = (matches!(p.what, What::Menu(_)) && s.what != p.what) || (p.what == What::Companion && shown.panel_pos.is_some());
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
                     s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) })?;
@@ -688,12 +707,17 @@ impl Overlay {
                 }
             }
         }
-        let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_))).map(|b| self.to_the_edge(st, b.0, b.1.rect)).collect();
+        let resting: Vec<Rect> = self
+            .bar
+            .iter()
+            .filter(|b| self.shows_island(st, b.0) && matches!(b.1.what, What::Island(_)) && !(b.0 == Island::Companion && st.cfg.companion.floating))
+            .map(|b| self.to_the_edge(st, b.0, b.1.rect))
+            .collect();
         for r in resting {
             let r = px(r, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
+        for s in self.bar.iter().filter(|b| self.shows_island(st, b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(&s.what, s.rect.h) * k) as i32));
         }
@@ -768,16 +792,25 @@ impl Overlay {
         }?;
         Some(f(&cx, surface))
     }
+    /// Whether `i` is currently visible on this screen (including a freely floating companion when the bar hides).
+    fn shows_island(&self, st: &State, i: Island) -> bool {
+        self.side.shows(i) || (i == Island::Companion && st.cfg.companion.floating && self.side != Side::Gone && !self.kept_off)
+    }
+
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
         let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop];
-        // An open panel covers its neighbours.
-        let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
-        slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
+        // A floating companion sits above all taskbar islands; an open panel covers its neighbours.
+        let (float_comp, others): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.shows_island(st, b.0)).partition(|b| b.0 == Island::Companion && st.cfg.companion.floating);
+        let (open, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(|b| !matches!(b.1.what, What::Island(_)));
+        slots.extend(float_comp.into_iter().chain(open).chain(rest).map(|b| Slot::Bar(b.0)));
         slots.into_iter().find_map(|s| {
             let f = self.surface(s)?;
             let below = || {
                 let What::Island(i) = f.what else { return None };
+                if i == Island::Companion && st.cfg.companion.floating {
+                    return None;
+                }
                 self.to_the_edge(st, i, f.rect).contains(x, y).then(|| ((x - f.rect.x).min(f.rect.w - 1.0), f.rect.h / 2.0))
             };
             let (lx, ly) = f.local(x, y).or_else(below)?;
@@ -871,7 +904,9 @@ impl Overlay {
             self.unseen |= !was.shows(Island::Pill) && self.alone != alone;
             self.alone = alone;
         }
-        let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)));
+        let was_shown = |i: Island| was.shows(i) || (i == Island::Companion && st.cfg.companion.floating && was != Side::Gone && !self.kept_off);
+        let now_shown = |i: Island| self.shows_island(st, i);
+        let time = self.carry(st, motion, from, |i| Some(now_shown(i)).filter(|on| *on != was_shown(i)));
         if (was == Side::Here) != (side == Side::Here) {
             self.carry_dock(st, motion, side == Side::Here);
         }
@@ -912,7 +947,7 @@ impl Overlay {
     }
     /// An island rises to meet the pointer.
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
-        if st.cfg.look.bar_style != BarStyle::Islands {
+        if st.cfg.look.bar_style != BarStyle::Islands || (i == Island::Companion && st.cfg.companion.floating) {
             return;
         }
         let Some(s) = self.surface(Slot::Bar(i)).filter(|s| i != Island::Apps && (!up || matches!(s.what, What::Island(_)))) else { return };

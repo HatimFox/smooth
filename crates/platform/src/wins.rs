@@ -208,6 +208,18 @@ pub fn is_desktop(h: isize) -> bool {
 pub fn is_minimized(h: isize) -> bool {
     unsafe { IsIconic(hwnd(h)).as_bool() }
 }
+/// Whether `h` currently has the `WS_EX_TOPMOST` (Always on top) flag set.
+pub fn is_topmost(h: isize) -> bool {
+    h != 0 && unsafe { (GetWindowLongW(hwnd(h), GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0 }
+}
+/// Pins or unpins `h` above all non-topmost windows without stealing focus.
+pub fn set_topmost(h: isize, on: bool) -> bool {
+    if h == 0 || !exists(h) {
+        return false;
+    }
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe { SetWindowPos(hwnd(h), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).is_ok() }
+}
 pub fn activate(h: isize) {
     unsafe {
         let w = hwnd(h);

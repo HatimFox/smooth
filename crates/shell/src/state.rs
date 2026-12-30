@@ -89,6 +89,8 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    /// A single open window preview card.
+    Window(isize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +198,7 @@ pub enum Act {
     EndTask(String),
     EndProcess(u32),
     Window(isize),
+    ToggleTopmost(isize),
     ShowDesktop,
     CompanionPet,
     CompanionQuick(smooth_core::ai_chat::QuickPrompt),
@@ -271,6 +274,8 @@ pub enum Act {
     Town(Town),
     Set(Change),
     Autostart(bool),
+    ExportSettings,
+    ImportSettings,
     Claude(Claude),
     /// Ask for a new version now.
     LookForUpdate,

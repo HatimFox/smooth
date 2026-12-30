@@ -69,8 +69,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
-    // The companion lives on the primary screen only.
-    items.retain(|i| i.kind != Island::Companion || st.main == 0 || ctx.monitor == st.main);
+    // The companion lives on the primary screen only, and leaves the taskbar row when floating freely on screen.
+    items.retain(|i| i.kind != Island::Companion || (!st.cfg.companion.floating && (st.main == 0 || ctx.monitor == st.main)));
     // The apps take what the others leave.
     let n = st.tasks_on(ctx.monitor).len();
     loop {
@@ -398,5 +398,10 @@ mod tests {
         let on_other = islands(&st, &sh, &mut secondary, None);
         assert!(on_main.iter().any(|(i, _)| *i == Island::Companion));
         assert!(!on_other.iter().any(|(i, _)| *i == Island::Companion));
+
+        // When floating mode is enabled, the companion leaves the taskbar row on all monitors.
+        st.cfg.companion.floating = true;
+        let on_main_float = islands(&st, &sh, &mut primary, None);
+        assert!(!on_main_float.iter().any(|(i, _)| *i == Island::Companion));
     }
 }

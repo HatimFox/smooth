@@ -72,6 +72,8 @@ pub enum Msg {
     Phone(smooth_core::phone::Phone, Vec<Option<Pixels>>),
     Parcel(isize, Option<os::share::Parcel>),
     ChosenIcon(String, String),
+    ExportSettings(String),
+    ImportSettings(String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
     /// Recognized text from a screen region; `None` if cancelled, empty if no text was found.
@@ -585,6 +587,26 @@ pub fn choose_icon(link: &Link, id: String) {
     thread("icon", move || {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
+        }
+    });
+}
+
+/// Opens a Save dialog on a background thread so the user can export `settings.toml`.
+pub fn export_settings(link: &Link) {
+    let link = link.clone();
+    thread("export-settings", move || {
+        if let Some(p) = crate::pick::save_settings() {
+            link.send(Msg::ExportSettings(p));
+        }
+    });
+}
+
+/// Opens a file dialog on a background thread so the user can import a saved `settings.toml`.
+pub fn import_settings(link: &Link) {
+    let link = link.clone();
+    thread("import-settings", move || {
+        if let Some(p) = crate::pick::open_settings() {
+            link.send(Msg::ImportSettings(p));
         }
     });
 }

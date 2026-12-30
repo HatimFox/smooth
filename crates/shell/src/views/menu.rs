@@ -35,7 +35,8 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
     match m {
         Menu::App(id) => {
             let t = st.tasks.iter().find(|t| t.id == *id);
-            let windows = st.windows_on(id, monitor).len();
+            let win_list = st.windows_on(id, monitor);
+            let windows = win_list.len();
             let open = windows > 0;
             let game = id.starts_with("steam:");
             let mut v = vec![];
@@ -51,6 +52,10 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             if windows > 1 {
                 // The way to them without a mouse to hover with.
                 v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
+            }
+            if let Some(target) = win_list.iter().find(|w| w.hwnd == st.active).or_else(|| win_list.first()) {
+                let top = smooth_platform::wins::is_topmost(target.hwnd);
+                v.push(i(if top { g::CHECK } else { g::PIN }, tr("Always on top"), Act::ToggleTopmost(target.hwnd)));
             }
             v.push(None);
             v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
@@ -160,6 +165,17 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             i(g::BOLT, tr("Open chat"), Act::Open(What::Companion)),
             i(g::SUN, tr("Say hi"), Act::CompanionPet),
             None,
+            i(
+                if st.cfg.companion.floating { g::CHECK } else { NONE },
+                tr("Float on screen"),
+                Act::Set(std::rc::Rc::new(|c| {
+                    c.companion.floating ^= true;
+                    if !c.companion.floating {
+                        c.companion.panel_x = None;
+                        c.companion.panel_y = None;
+                    }
+                })),
+            ),
             i(if st.cfg.companion.follow_mouse { g::CHECK } else { NONE }, tr("Follow the pointer"), Act::Set(std::rc::Rc::new(|c| c.companion.follow_mouse ^= true))),
             i(if st.cfg.companion.stickers { g::CHECK } else { NONE }, tr("Floating stickers"), Act::Set(std::rc::Rc::new(|c| c.companion.stickers ^= true))),
             i(if st.cfg.companion.reactions { g::CHECK } else { NONE }, tr("React to music and alerts"), Act::Set(std::rc::Rc::new(|c| c.companion.reactions ^= true))),
@@ -184,6 +200,10 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             i(g::RESTART, tr("Restart"), Act::Session(Session::Restart)),
             i(g::POWER, tr("Shut down"), Act::Session(Session::ShutDown)),
         ],
+        Menu::Window(hwnd) => {
+            let top = smooth_platform::wins::is_topmost(*hwnd);
+            vec![i(if top { g::CHECK } else { g::PIN }, tr("Always on top"), Act::ToggleTopmost(*hwnd)), None, i(g::CLOSE, tr("Close"), Act::CloseWindow(*hwnd))]
+        }
         Menu::Tray(pid, key) => {
             let (glyph, label) = if st.cfg.bar.tray_pins.contains(key) { (g::UNPIN, tr("Unpin from the bar")) } else { (g::PIN, tr("Pin to the bar")) };
             let mut rows = vec![i(glyph, label, super::quick::toggle_pin(key.clone()))];

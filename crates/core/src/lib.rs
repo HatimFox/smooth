@@ -8,6 +8,7 @@ pub mod codes;
 pub mod companion;
 pub mod config;
 pub mod controls;
+pub mod convert;
 pub mod date;
 pub mod desktops;
 pub mod drag;

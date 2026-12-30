@@ -264,7 +264,7 @@ pub struct App {
     /// Monotonic startup time for companion poke cooldowns.
     started: Instant,
     /// Last horizontal position and timestamp while dragging the companion island.
-    companion_drag: Option<(f32, Instant)>,
+    companion_drag: Option<(f32, f32, Instant)>,
     quit: bool,
 }
 
@@ -859,8 +859,9 @@ impl App {
                 }
                 // Clicking anywhere else closes what is open. If it is on another screen, the keyboard has only gone there.
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
-                // What is in the middle of the screen is a window of its own, and stays next to the others.
-                if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(in_the_middle) {
+                // What is in the middle of the screen — or a floating Companion chat window — stays open next to other apps.
+                let stays_open = self.panel().is_some_and(in_the_middle) || (self.panel() == Some(&What::Companion) && self.st.cfg.companion.floating);
+                if !on && !self.soft && here(&self.shown.panel) && !stays_open {
                     if self.panel() == Some(&What::Start) && self.game_wake.on_deactivate(Instant::now(), win::any_mouse_down()) == smooth_core::game::Deactivate::Refocus {
                         if !self.run.trial && self.st.cfg.general.replace_taskbar {
                             taskbar::cover();
@@ -877,7 +878,7 @@ impl App {
                     if here(&self.shown.menu) {
                         self.close_menu();
                     }
-                    if matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) {
+                    if matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_) | What::Companion)) {
                         // What is typed now goes elsewhere.
                         self.set_field(None);
                     }
@@ -1369,6 +1370,8 @@ impl App {
             Msg::ChosenIcon(id, path) => self.set(move |c| {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
+            Msg::ExportSettings(path) => self.export_settings_to(&path),
+            Msg::ImportSettings(path) => self.import_settings_from(&path),
             Msg::Picked(p) => self.picked(p),
             Msg::OcrText(Some(text)) => {
                 if text.is_empty() {
@@ -1846,11 +1849,12 @@ impl App {
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let floating_comp = self.st.cfg.companion.floating && self.st.cfg.bar.order.contains(&Island::Companion) && (self.st.main == 0 || id == self.st.main);
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
+                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id) || (floating_comp && !full),
                 news: pointed || shot || self.news(full),
             });
             if s.side != side {
@@ -2497,6 +2501,7 @@ impl App {
         }
         let len = smooth_core::i18n::exact(t.total);
         self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
+        self.companion_timer_done(t.focus);
         self.dirty |= topic::TIMER;
     }
 
@@ -2595,6 +2600,9 @@ impl App {
         if was.bar.order != now.bar.order {
             self.follow_phone();
         }
+        if was.companion.floating != now.companion.floating {
+            self.look_around();
+        }
         if (was.bar.order != now.bar.order || was.bar.disk != now.bar.disk) && now.bar.order.contains(&Island::Disk) {
             self.later(Tick::Stats, 0);
         }
@@ -2602,6 +2610,40 @@ impl App {
             self.after(Tick::Restyle, 0);
         }
         self.dirty = topic::ALL;
+    }
+
+    fn export_settings_to(&mut self, path: &str) {
+        match self.st.cfg.save(std::path::Path::new(path)) {
+            Ok(()) => {
+                let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+                self.say(tr("Settings exported"), name);
+            }
+            Err(_) => self.say(tr("Export settings"), tr("That did not work")),
+        }
+    }
+
+    fn import_settings_from(&mut self, path: &str) {
+        const MAX_SETTINGS_BYTES: u64 = 512 * 1024;
+        let ok_size = std::fs::metadata(path).is_ok_and(|m| m.len() > 0 && m.len() <= MAX_SETTINGS_BYTES);
+        let raw = if ok_size { std::fs::read_to_string(path).ok() } else { None };
+        let Some(imported) = raw.and_then(|s| Config::import(&s)) else {
+            return self.say(tr("Import settings"), tr("Invalid settings file"));
+        };
+        let copy = imported.clone();
+        self.set(move |c| *c = imported);
+        for (f, t) in [
+            (Field::Name, &copy.general.name),
+            (Field::Font, &copy.look.font),
+            (Field::Github, &copy.feeds.github),
+            (Field::CompanionModel, &copy.companion.model),
+            (Field::CompanionEndpoint, &copy.companion.endpoint),
+            (Field::CompanionApiKey, &copy.companion.api_key),
+            (Field::CompanionSystemPrompt, &copy.companion.system_prompt),
+        ] {
+            self.st.drafts.insert(f, TextBox::new(t));
+        }
+        let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+        self.say(tr("Settings imported"), name);
     }
 
     /// Starts following the phone once its island is on the bar.
@@ -2996,6 +3038,7 @@ impl App {
         for act in reply.actions {
             match act {
                 AgentAction::BarEdge(edge) => self.set(move |c| c.bar.edge = edge),
+                AgentAction::BarStyle(style) => self.set(move |c| c.look.bar_style = style),
                 AgentAction::BarHide(hide) => self.set(move |c| c.bar.hide = hide),
                 AgentAction::BarIconSize(px) => self.set(move |c| c.bar.icon_size = px),
                 AgentAction::BarFloatingPanels(on) => self.set(move |c| c.bar.floating_panels = on),
@@ -3070,6 +3113,13 @@ impl App {
                 AgentAction::CompanionStyle(style) => self.set(move |c| c.companion.style = style),
                 AgentAction::CompanionStickers(on) => self.set(move |c| c.companion.stickers = on),
                 AgentAction::CompanionFollowMouse(on) => self.set(move |c| c.companion.follow_mouse = on),
+                AgentAction::CompanionFloating(on) => self.set(move |c| {
+                    c.companion.floating = on;
+                    if !on {
+                        c.companion.panel_x = None;
+                        c.companion.panel_y = None;
+                    }
+                }),
                 AgentAction::ClearChat => {
                     self.companion_clear();
                     cleared = true;
@@ -3093,7 +3143,7 @@ impl App {
             self.after(Tick::Save, 500);
         }
         if did_focus {
-            self.companion_action(smooth_core::companion::ActionKind::Focus);
+            // Focus timer already entered calm Focus mode via `self.timer(..., true)`.
         } else if did_action {
             self.companion_action(smooth_core::companion::ActionKind::AgentTask);
         } else {
@@ -3225,6 +3275,39 @@ impl App {
         self.later(Tick::CompanionReset, reset_ms);
     }
 
+    pub fn companion_focus_start(&mut self) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions || !self.visible || self.game {
+            return;
+        }
+        let reset_ms = self.st.companion.start_focus(self.st.cfg.companion.stickers);
+        self.companion_ensure_pulse();
+        self.dirty |= topic::COMPANION;
+        self.after(Tick::CompanionAnim, 45);
+        self.later(Tick::CompanionReset, reset_ms);
+    }
+
+    pub fn companion_timer_done(&mut self, focus: bool) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions || !self.visible || self.game {
+            return;
+        }
+        let reset_ms = self.st.companion.on_timer_done(focus, self.st.cfg.companion.stickers);
+        self.companion_ensure_pulse();
+        self.dirty |= topic::COMPANION;
+        self.after(Tick::CompanionAnim, 45);
+        self.later(Tick::CompanionReset, reset_ms);
+    }
+
+    pub fn companion_sync_focus(&mut self) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions || self.st.companion.is_busy() {
+            return;
+        }
+        let base = self.companion_baseline();
+        if self.st.companion.mood != base {
+            self.st.companion.mood = base;
+            self.dirty |= topic::COMPANION;
+        }
+    }
+
     pub fn companion_action(&mut self, kind: smooth_core::companion::ActionKind) {
         if !self.st.cfg.bar.order.contains(&Island::Companion) || !self.st.cfg.companion.reactions || !self.visible || self.game {
             return;
@@ -3254,8 +3337,8 @@ impl App {
         }
     }
 
-    pub fn companion_drag_start(&mut self, x: f32) {
-        self.companion_drag = Some((x, Instant::now()));
+    pub fn companion_drag_start(&mut self, x: f32, y: f32) {
+        self.companion_drag = Some((x, y, Instant::now()));
         self.cancel(Tick::CompanionReset);
         self.st.companion.on_drag_start();
         self.companion_ensure_pulse();
@@ -3263,13 +3346,17 @@ impl App {
         self.after(Tick::CompanionAnim, 45);
     }
 
-    pub fn companion_drag_move(&mut self, x: f32) {
+    pub fn companion_drag_move(&mut self, x: f32, y: f32) {
         let now = Instant::now();
-        let (dx, dt_ms) = match self.companion_drag.replace((x, now)) {
-            Some((prev_x, prev_at)) => (x - prev_x, now.saturating_duration_since(prev_at).as_millis() as u64),
+        let (delta, dt_ms) = match self.companion_drag.replace((x, y, now)) {
+            Some((prev_x, prev_y, prev_at)) => {
+                let (dx, dy) = (x - prev_x, y - prev_y);
+                let signed = dx.hypot(dy).copysign(if dx.abs() >= dy.abs() { dx } else { dy });
+                (signed, now.saturating_duration_since(prev_at).as_millis() as u64)
+            }
             None => (0.0, 16),
         };
-        self.st.companion.on_drag_move(dx, dt_ms, self.st.cfg.companion.stickers);
+        self.st.companion.on_drag_move(delta, dt_ms, self.st.cfg.companion.stickers);
         self.dirty |= topic::COMPANION;
         if !self.waiting(Tick::CompanionAnim) {
             self.after(Tick::CompanionAnim, 45);
@@ -3374,7 +3461,14 @@ impl App {
             || self.st.companion.dance_step > 0
             || self.st.companion.weather_step > 0
             || self.st.companion.speak_step > 0
-            || matches!(self.st.companion.mood, smooth_core::companion::Mood::Giggle | smooth_core::companion::Mood::Scan | smooth_core::companion::Mood::Yawn | smooth_core::companion::Mood::NodOff)
+            || matches!(
+                self.st.companion.mood,
+                smooth_core::companion::Mood::Giggle
+                    | smooth_core::companion::Mood::Scan
+                    | smooth_core::companion::Mood::Yawn
+                    | smooth_core::companion::Mood::NodOff
+                    | smooth_core::companion::Mood::Celebrate
+            )
             || self.st.companion.sticker == Some(smooth_core::companion::Sticker::Alert)
             || self.st.companion.mood == smooth_core::companion::Mood::Dizzy
         {

@@ -75,8 +75,11 @@ fn companion_action_kind(a: &Act) -> Option<smooth_core::companion::ActionKind> 
         | Act::Connect(_, _)
         | Act::Disconnect
         | Act::ForgetWifi(_)
+        | Act::ToggleTopmost(_)
+        | Act::ExportSettings
+        | Act::ImportSettings
         | Act::CompanionUndo => Some(ActionKind::System),
-        Act::Focus | Act::Timer(_) => Some(ActionKind::Focus),
+        Act::Timer(_) => Some(ActionKind::Focus),
         _ => None,
     }
 }
@@ -201,6 +204,17 @@ impl App {
                 self.close(false);
                 wins::activate(h);
             }
+            Act::ToggleTopmost(h) => {
+                let on = !wins::is_topmost(h);
+                if wins::set_topmost(h, on) {
+                    for s in &self.screens {
+                        s.raise();
+                    }
+                    self.dirty |= topic::APPS;
+                } else {
+                    self.say(tr("Always on top"), tr("That did not work"));
+                }
+            }
             Act::ShowDesktop => self.show_desktop(),
             Act::CompanionPet => self.companion_pet(),
             Act::CompanionQuick(kind) => self.companion_quick(kind),
@@ -270,11 +284,13 @@ impl App {
                     }
                 }
                 self.cancel(Tick::Second);
+                self.companion_sync_focus();
                 self.dirty |= topic::TIMER;
             }
             Act::TimerStop => {
                 self.st.timer = None;
                 self.cancel(Tick::Second);
+                self.companion_sync_focus();
                 self.dirty |= topic::TIMER;
             }
 
@@ -595,6 +611,8 @@ impl App {
                 self.st.autostart = crate::install::autostart();
                 self.dirty |= topic::VIEW;
             }
+            Act::ExportSettings => jobs::export_settings(&self.link),
+            Act::ImportSettings => jobs::import_settings(&self.link),
             Act::Claude(to) => {
                 let done = if to == Claude::Code { crate::install::claude_setup() } else { crate::install::claude_undo() };
                 match &done {
@@ -755,6 +773,9 @@ impl App {
     pub(crate) fn timer(&mut self, secs: i64, focus: bool) {
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
         self.cancel(Tick::Second);
+        if focus {
+            self.companion_focus_start();
+        }
         self.dirty |= topic::TIMER;
         if self.panel() == Some(&What::Start) {
             self.close(true);

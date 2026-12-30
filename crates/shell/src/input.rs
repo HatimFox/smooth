@@ -50,6 +50,16 @@ pub enum Grab {
     /// An app being moved along the bar.
     App(String, isize),
     Island(Island),
+    /// The floating companion pill being dragged freely in 2D anywhere on the screen.
+    FloatCompanion {
+        dx: f32,
+        dy: f32,
+    },
+    /// The companion chat window being dragged freely by its header bar anywhere on the screen.
+    FloatPanel {
+        dx: f32,
+        dy: f32,
+    },
     /// A window hanging on the pointer by its picture.
     Window,
 }
@@ -150,6 +160,20 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
+                    (Slot::Bar(Island::Companion), None) if self.st.cfg.companion.floating && far > TAKE_DRAG => {
+                        let place = *place;
+                        let (px, py) = (*px, *py);
+                        self.cancel(Tick::CompanionHold);
+                        self.hide_tip();
+                        self.squeeze(n, Slot::Bar(Island::Companion), false);
+                        self.feel(n, Slot::Bar(Island::Companion), place, None);
+                        if let Some(surf) = self.screens[n].surface(Slot::Bar(Island::Companion)) {
+                            let (dx, dy) = (px - surf.rect.x, py - surf.rect.y);
+                            self.grab = Grab::FloatCompanion { dx, dy };
+                            self.companion_drag_start(x, y);
+                            self.drag_floating_companion(n, x - dx, y - dy, x, y);
+                        }
+                    }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
@@ -159,7 +183,7 @@ impl App {
                         self.feel(n, Slot::Bar(i), place, None);
                         self.grab = Grab::Island(i);
                         if i == Island::Companion {
-                            self.companion_drag_start(x);
+                            self.companion_drag_start(x, y);
                         }
                         self.drag_island(n, i, x);
                     }
@@ -191,6 +215,14 @@ impl App {
             Grab::Island(i) => {
                 let i = *i;
                 self.drag_island(n, i, x);
+            }
+            Grab::FloatCompanion { dx, dy, .. } => {
+                let (dx, dy) = (*dx, *dy);
+                self.drag_floating_companion(n, x - dx, y - dy, x, y);
+            }
+            Grab::FloatPanel { dx, dy, .. } => {
+                let (dx, dy) = (*dx, *dy);
+                self.drag_floating_panel(n, x - dx, y - dy);
             }
             Grab::Window => {}
         }
@@ -371,6 +403,20 @@ impl App {
         }
         let Some((slot, place)) = hit else { return };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
+            // Grabbing the header bar of the companion chat window drags it freely anywhere on screen.
+            if slot == Slot::Pop && button == Button::Left && self.panel() == Some(&What::Companion) {
+                if wins::foreground() != h {
+                    self.keep_open(h);
+                }
+                if let Some(surf) = self.screens[n].surface(Slot::Pop) {
+                    if y - surf.rect.y <= 70.0 {
+                        let (dx, dy) = (x - surf.rect.x, y - surf.rect.y);
+                        win::capture(Some(h));
+                        self.grab = Grab::FloatPanel { dx, dy };
+                        return;
+                    }
+                }
+            }
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
@@ -389,7 +435,9 @@ impl App {
             self.keep_open(h);
         }
         // Back from another window to one of ours that stayed open.
-        if slot == Slot::Sheet && matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) && wins::foreground() != h {
+        let stays_open = (slot == Slot::Sheet && matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))))
+            || (slot == Slot::Pop && self.panel() == Some(&What::Companion) && self.st.cfg.companion.floating);
+        if stays_open && wins::foreground() != h {
             self.keep_open(h);
         }
         win::capture(Some(h));
@@ -408,7 +456,7 @@ impl App {
                 if button == Button::Left && matches!(slot, Slot::Bar(_)) {
                     self.squeeze(n, slot, true);
                 }
-                if button == Button::Left && slot == Slot::Bar(Island::Companion) && self.shown.panel.is_none() {
+                if button == Button::Left && slot == Slot::Bar(Island::Companion) && (self.st.cfg.companion.floating || self.shown.panel.is_none()) {
                     self.later(Tick::CompanionHold, 220);
                 }
                 self.feel(n, slot, place, Some((x, y)));
@@ -503,6 +551,30 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
+            Grab::FloatCompanion { .. } => {
+                if let Some((nx, ny)) = self.shown.float_pos.take() {
+                    let keep_panel = self.panel() == Some(&What::Companion);
+                    self.set(move |c| {
+                        c.companion.float_x = nx;
+                        c.companion.float_y = ny;
+                        if !keep_panel {
+                            c.companion.panel_x = None;
+                            c.companion.panel_y = None;
+                        }
+                    });
+                }
+                self.companion_drag_end();
+                self.dirty |= topic::VIEW;
+            }
+            Grab::FloatPanel { .. } => {
+                if let Some((nx, ny)) = self.shown.panel_pos.take() {
+                    self.set(move |c| {
+                        c.companion.panel_x = Some(nx);
+                        c.companion.panel_y = Some(ny);
+                    });
+                }
+                self.dirty |= topic::VIEW;
+            }
             Grab::Window => self.drop_window(),
             _ => {}
         }
@@ -533,6 +605,15 @@ impl App {
                 if i == Island::Companion {
                     self.companion_drag_end();
                 }
+                self.dirty |= topic::VIEW;
+            }
+            Grab::FloatCompanion { .. } => {
+                self.shown.float_pos = None;
+                self.companion_drag_end();
+                self.dirty |= topic::VIEW;
+            }
+            Grab::FloatPanel { .. } => {
+                self.shown.panel_pos = None;
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => {
@@ -627,25 +708,48 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
-    /// Long-pressing the companion island picks it up immediately for smooth bar dragging.
+    /// Long-pressing the companion island picks it up immediately for smooth bar or free-screen dragging.
     pub fn companion_hold(&mut self) {
-        let Grab::Press { win, slot: Slot::Bar(Island::Companion), place, button: Button::Left, .. } = self.grab else { return };
-        if self.shown.panel.is_some() {
+        let Grab::Press { win, slot: Slot::Bar(Island::Companion), place, button: Button::Left, x: px, y: py, .. } = self.grab else { return };
+        if !self.st.cfg.companion.floating && self.shown.panel.is_some() {
             return;
         }
         let Some(n) = self.index(win) else { return };
-        let (x, _) = self.screens[n].desktop_point(self.last.0, self.last.1);
+        let (x, y) = self.screens[n].desktop_point(self.last.0, self.last.1);
         self.hide_tip();
         self.squeeze(n, Slot::Bar(Island::Companion), false);
         self.feel(n, Slot::Bar(Island::Companion), place, None);
+        if self.st.cfg.companion.floating {
+            if let Some(surf) = self.screens[n].surface(Slot::Bar(Island::Companion)) {
+                let (dx, dy) = (px - surf.rect.x, py - surf.rect.y);
+                self.grab = Grab::FloatCompanion { dx, dy };
+                self.companion_drag_start(x, y);
+                self.drag_floating_companion(n, x - dx, y - dy, x, y);
+            }
+            return;
+        }
         self.grab = Grab::Island(Island::Companion);
-        self.companion_drag_start(x);
+        self.companion_drag_start(x, y);
         self.drag_island(n, Island::Companion, x);
+    }
+    fn drag_floating_companion(&mut self, n: usize, raw_x: f32, raw_y: f32, ptr_x: f32, ptr_y: f32) {
+        let ctx = self.screens[n].ctx;
+        let r = smooth_core::companion::floating_pill_rect(ctx.w, ctx.h, crate::views::companion::W, crate::views::bar::H, raw_x.max(0.0), raw_y.max(0.0), crate::layout::MARGIN);
+        self.shown.float_pos = Some((r.x, r.y));
+        self.companion_drag_move(ptr_x, ptr_y);
+        self.dirty |= topic::VIEW;
+    }
+    fn drag_floating_panel(&mut self, n: usize, raw_x: f32, raw_y: f32) {
+        let ctx = self.screens[n].ctx;
+        let (pw, ph) = crate::views::companion::panel_size(ctx);
+        let r = smooth_core::companion::floating_panel_rect(ctx.w, ctx.h, pw, ph, rect(0.0, 0.0, 0.0, 0.0), Some((raw_x, raw_y)), crate::layout::MARGIN);
+        self.shown.panel_pos = Some((r.x, r.y));
+        self.dirty |= topic::VIEW;
     }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
         self.shown.held = Some((i, x));
         if i == Island::Companion {
-            self.companion_drag_move(x);
+            self.companion_drag_move(x, 0.0);
         }
         self.dirty |= topic::VIEW;
         // The first island to the right of the pointer comes after it.
