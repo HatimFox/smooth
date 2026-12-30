@@ -74,6 +74,8 @@ pub enum AgentAction {
     CompanionStickers(bool),
     CompanionFollowMouse(bool),
     CompanionFloating(bool),
+    CompanionHideFromCapture(bool),
+    CompanionClickThrough(bool),
     ClearChat,
 }
 
@@ -99,6 +101,8 @@ impl AgentAction {
                 | AgentAction::CompanionStickers(_)
                 | AgentAction::CompanionFollowMouse(_)
                 | AgentAction::CompanionFloating(_)
+                | AgentAction::CompanionHideFromCapture(_)
+                | AgentAction::CompanionClickThrough(_)
         )
     }
 }
@@ -790,6 +794,40 @@ fn parse_single_clause(raw: &str, cfg: &Config, ar: bool) -> Option<(AgentAction
             };
             return Some((AgentAction::CompanionFloating(true), msg.into()));
         }
+    }
+    if has_any(&n, &["screen capture", "screen share", "stream safe", "streaming", "مشاركه الشاشه", "التقاط الشاشه", "التسجيل", "البث"])
+        && (want_on || want_off || has_any(&n, &["hide", "exclude", "اخف", "اخفاء", "show", "اظهر", "اظهار"]))
+    {
+        let explicit_hide = has_any(&n, &["hide", "exclude", "اخف", "اخفاء"]);
+        let explicit_show = has_any(&n, &["show", "allow", "visible", "اظهر", "اظهار", "اسمح"]);
+        let hide = explicit_hide || (!explicit_show && !want_off);
+        let msg = if ar {
+            if hide {
+                "تم تفعيل وضع الخصوصية وإخفاء النافذة من مشاركة الشاشة والتسجيل."
+            } else {
+                "تم السماح بظهور النافذة في مشاركة الشاشة والتسجيل."
+            }
+        } else if hide {
+            "Enabled Stream-safe privacy mode (hidden from screen capture and sharing)."
+        } else {
+            "Disabled screen-capture exclusion (overlay is visible in screen sharing)."
+        };
+        return Some((AgentAction::CompanionHideFromCapture(hide), msg.into()));
+    }
+    if has_any(&n, &["click through", "click-through", "pass through", "pass-through", "النقر عبر", "المرور عبر", "شفاف للنقر"]) {
+        let on = !want_off;
+        let msg = if ar {
+            if on {
+                "تم تفعيل وضع المرور عبر النافذة (Click-through HUD). اضغط Ctrl+Shift+Alt+T لإيقافه في أي وقت."
+            } else {
+                "تم إيقاف وضع المرور عبر النافذة (Click-through HUD)."
+            }
+        } else if on {
+            "Enabled Click-through HUD mode. Press Ctrl+Shift+Alt+T anytime to toggle it back off."
+        } else {
+            "Disabled Click-through HUD mode."
+        };
+        return Some((AgentAction::CompanionClickThrough(on), msg.into()));
     }
     if has_any(&n, &["sticker", "stickers", "ملصق", "الملصق", "ستيكر"]) && (want_on || want_off) {
         let on = !want_off;
@@ -3766,5 +3804,17 @@ mod tests {
         assert_eq!(fl_ar.actions, vec![AgentAction::CompanionFloating(true)]);
         let dock_ar = try_execute_command("ارجع الروبوت للشريط", &cfg).unwrap();
         assert_eq!(dock_ar.actions, vec![AgentAction::CompanionFloating(false)]);
+
+        // Stream-safe privacy mode (WDA_EXCLUDEFROMCAPTURE) commands.
+        let priv_on = try_execute_command("hide from screen capture", &cfg).unwrap();
+        assert_eq!(priv_on.actions, vec![AgentAction::CompanionHideFromCapture(true)]);
+        let priv_off = try_execute_command("show in screen share", &cfg).unwrap();
+        assert_eq!(priv_off.actions, vec![AgentAction::CompanionHideFromCapture(false)]);
+
+        // Click-through HUD commands.
+        let ct_on = try_execute_command("enable click through mode", &cfg).unwrap();
+        assert_eq!(ct_on.actions, vec![AgentAction::CompanionClickThrough(true)]);
+        let ct_off = try_execute_command("disable click through", &cfg).unwrap();
+        assert_eq!(ct_off.actions, vec![AgentAction::CompanionClickThrough(false)]);
     }
 }

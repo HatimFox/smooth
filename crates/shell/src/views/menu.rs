@@ -176,6 +176,17 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                     }
                 })),
             ),
+            i(if st.cfg.companion.hide_from_capture { g::CHECK } else { NONE }, tr("Hide from screen capture"), Act::Set(std::rc::Rc::new(|c| c.companion.hide_from_capture ^= true))),
+            i(
+                if st.cfg.companion.click_through { g::CHECK } else { NONE },
+                tr("Click-through HUD"),
+                Act::Set(std::rc::Rc::new(|c| {
+                    c.companion.click_through ^= true;
+                    if c.companion.click_through {
+                        c.companion.floating = true;
+                    }
+                })),
+            ),
             i(if st.cfg.companion.follow_mouse { g::CHECK } else { NONE }, tr("Follow the pointer"), Act::Set(std::rc::Rc::new(|c| c.companion.follow_mouse ^= true))),
             i(if st.cfg.companion.stickers { g::CHECK } else { NONE }, tr("Floating stickers"), Act::Set(std::rc::Rc::new(|c| c.companion.stickers ^= true))),
             i(if st.cfg.companion.reactions { g::CHECK } else { NONE }, tr("React to music and alerts"), Act::Set(std::rc::Rc::new(|c| c.companion.reactions ^= true))),

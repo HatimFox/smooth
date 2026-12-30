@@ -403,11 +403,9 @@ impl App {
         }
         let Some((slot, place)) = hit else { return };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
-            // Grabbing the header bar of the companion chat window drags it freely anywhere on screen.
+            // Grabbing the header bar of the companion chat window drags it freely anywhere on screen
+            // without stealing focus from the currently active application.
             if slot == Slot::Pop && button == Button::Left && self.panel() == Some(&What::Companion) {
-                if wins::foreground() != h {
-                    self.keep_open(h);
-                }
                 if let Some(surf) = self.screens[n].surface(Slot::Pop) {
                     if y - surf.rect.y <= 70.0 {
                         let (dx, dy) = (x - surf.rect.x, y - surf.rect.y);
@@ -435,9 +433,11 @@ impl App {
             self.keep_open(h);
         }
         // Back from another window to one of ours that stayed open.
-        let stays_open = (slot == Slot::Sheet && matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))))
-            || (slot == Slot::Pop && self.panel() == Some(&What::Companion) && self.st.cfg.companion.floating);
-        if stays_open && wins::foreground() != h {
+        // For the floating Companion HUD, only clicking its text field activates the window so
+        // non-typing HUD interactions never steal focus from the active game, browser, or editor.
+        let focus_sheet = slot == Slot::Sheet && matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_)));
+        let focus_float_field = slot == Slot::Pop && self.panel() == Some(&What::Companion) && self.st.cfg.companion.floating && button == Button::Left && matches!(spot.act, Act::Field(_));
+        if (focus_sheet || focus_float_field) && wins::foreground() != h {
             self.keep_open(h);
         }
         win::capture(Some(h));
@@ -553,24 +553,26 @@ impl App {
             }
             Grab::FloatCompanion { .. } => {
                 if let Some((nx, ny)) = self.shown.float_pos.take() {
-                    let keep_panel = self.panel() == Some(&What::Companion);
                     self.set(move |c| {
                         c.companion.float_x = nx;
                         c.companion.float_y = ny;
-                        if !keep_panel {
-                            c.companion.panel_x = None;
-                            c.companion.panel_y = None;
-                        }
+                        c.companion.panel_x = None;
+                        c.companion.panel_y = None;
                     });
                 }
                 self.companion_drag_end();
                 self.dirty |= topic::VIEW;
             }
             Grab::FloatPanel { .. } => {
+                let pill = self.shown.float_pos.take();
                 if let Some((nx, ny)) = self.shown.panel_pos.take() {
                     self.set(move |c| {
                         c.companion.panel_x = Some(nx);
                         c.companion.panel_y = Some(ny);
+                        if let Some((fx, fy)) = pill {
+                            c.companion.float_x = fx;
+                            c.companion.float_y = fy;
+                        }
                     });
                 }
                 self.dirty |= topic::VIEW;
@@ -614,6 +616,7 @@ impl App {
             }
             Grab::FloatPanel { .. } => {
                 self.shown.panel_pos = None;
+                self.shown.float_pos = None;
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => {
@@ -744,6 +747,10 @@ impl App {
         let (pw, ph) = crate::views::companion::panel_size(ctx);
         let r = smooth_core::companion::floating_panel_rect(ctx.w, ctx.h, pw, ph, rect(0.0, 0.0, 0.0, 0.0), Some((raw_x, raw_y)), crate::layout::MARGIN);
         self.shown.panel_pos = Some((r.x, r.y));
+        if self.st.cfg.companion.floating {
+            let pill = smooth_core::companion::pill_for_panel(ctx.w, ctx.h, crate::views::companion::W, crate::views::bar::H, r, crate::layout::MARGIN);
+            self.shown.float_pos = Some((pill.x, pill.y));
+        }
         self.dirty |= topic::VIEW;
     }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
@@ -1255,6 +1262,99 @@ impl App {
                     self.close(true);
                 } else {
                     self.open(What::Companion, Some(self.st.main), None);
+                }
+            }
+            Key::CompanionClickThrough => {
+                let next = !self.st.cfg.companion.click_through;
+                if next {
+                    self.let_go();
+                    self.hover = None;
+                } else {
+                    self.set_hud_type_mode(false);
+                }
+                self.set(move |c| {
+                    c.companion.click_through = next;
+                    if next {
+                        c.companion.floating = true;
+                    }
+                });
+                self.st.companion.start_blink(next);
+                self.dirty |= topic::COMPANION | topic::VIEW;
+                self.after(Tick::CompanionAnim, 45);
+            }
+            Key::CompanionToggle => {
+                if self.panel() == Some(&What::Companion) && !self.soft {
+                    self.close(false);
+                } else {
+                    if !self.st.cfg.companion.floating {
+                        self.set(|c| c.companion.floating = true);
+                    }
+                    self.open(What::Companion, Some(self.st.main), None);
+                }
+            }
+            Key::CompanionExplain => self.companion_hud_quick(smooth_core::ai_chat::QuickPrompt::Explain),
+            Key::CompanionTranslate => self.companion_hud_quick(smooth_core::ai_chat::QuickPrompt::Translate),
+            Key::CompanionTypeToggle => {
+                if self.st.hud_type_mode {
+                    self.set_hud_type_mode(false);
+                } else if self.st.cfg.bar.order.contains(&Island::Companion) {
+                    if self.panel() != Some(&What::Companion) {
+                        if !self.st.cfg.companion.floating {
+                            self.set(|c| c.companion.floating = true);
+                        }
+                        self.open(What::Companion, Some(self.st.main), None);
+                    }
+                    self.set_hud_type_mode(true);
+                }
+            }
+            Key::CompanionNudge(dx, dy) => self.companion_hud_nudge(dx, dy),
+            Key::CompanionScroll(dir) => self.companion_hud_scroll(dir),
+            Key::CompanionTypeEsc => self.set_hud_type_mode(false),
+            Key::CompanionTypeEnter => {
+                if self.st.hud_type_mode && self.panel() == Some(&What::Companion) {
+                    let prompt = self.st.draft(Field::Companion).trim().to_string();
+                    if !prompt.is_empty() && !self.st.chat_busy {
+                        self.st.drafts.insert(Field::Companion, TextBox::default());
+                        self.dirty |= topic::EDIT;
+                        self.companion_send(prompt);
+                    }
+                }
+            }
+            Key::CompanionTypeChar(c) => {
+                if self.st.hud_type_mode && self.panel() == Some(&What::Companion) && !c.is_control() {
+                    self.st.drafts.entry(Field::Companion).or_default().insert(c.encode_utf8(&mut [0; 4]));
+                    self.dirty |= topic::EDIT;
+                }
+            }
+            Key::CompanionTypeBack(ctrl) => {
+                if self.st.hud_type_mode && self.panel() == Some(&What::Companion) {
+                    self.st.drafts.entry(Field::Companion).or_default().delete(if ctrl { Move::WordLeft } else { Move::Left });
+                    self.dirty |= topic::EDIT;
+                }
+            }
+            Key::CompanionTypeDelete(ctrl) => {
+                if self.st.hud_type_mode && self.panel() == Some(&What::Companion) {
+                    self.st.drafts.entry(Field::Companion).or_default().delete(if ctrl { Move::WordRight } else { Move::Right });
+                    self.dirty |= topic::EDIT;
+                }
+            }
+            Key::CompanionTypeNav(vk, ctrl, shift) => {
+                if self.st.hud_type_mode && self.panel() == Some(&What::Companion) {
+                    let _ = self.edit_key(Field::Companion, VIRTUAL_KEY(vk), ctrl, shift);
+                }
+            }
+            Key::CompanionTypePaste => {
+                if self.st.hud_type_mode && self.panel() == Some(&What::Companion) {
+                    if let Some(clipboard::Clip::Text(s)) = clipboard::read(self.link_host()) {
+                        self.st.drafts.entry(Field::Companion).or_default().insert(&s);
+                        self.dirty |= topic::EDIT;
+                    }
+                }
+            }
+            Key::CompanionTypeSelectAll => {
+                if self.st.hud_type_mode && self.panel() == Some(&What::Companion) {
+                    self.st.drafts.entry(Field::Companion).or_default().select_all();
+                    self.dirty |= topic::EDIT;
                 }
             }
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),

@@ -547,6 +547,10 @@ pub struct CompanionCfg {
     pub save_history: bool,
     /// Float the companion pill and its chat window freely anywhere above the screen.
     pub floating: bool,
+    /// Exclude the overlay window from screen sharing, recording, and capture (`WDA_EXCLUDEFROMCAPTURE`).
+    pub hide_from_capture: bool,
+    /// Pass mouse hover and clicks straight through the floating companion and its chat window (`WS_EX_TRANSPARENT`).
+    pub click_through: bool,
     /// Saved logical position of the floating companion pill (`< 0.0` uses the default corner).
     pub float_x: f32,
     pub float_y: f32,
@@ -569,6 +573,8 @@ impl Default for CompanionCfg {
             system_prompt: String::new(),
             save_history: true,
             floating: false,
+            hide_from_capture: true,
+            click_through: false,
             float_x: -1.0,
             float_y: -1.0,
             panel_x: None,
@@ -945,6 +951,8 @@ mod tests {
         c.companion.save_history = false;
         c.companion.stickers = false;
         c.companion.floating = true;
+        c.companion.hide_from_capture = false;
+        c.companion.click_through = true;
         c.companion.float_x = 420.0;
         c.companion.float_y = 180.0;
         c.companion.panel_x = Some(300.0);

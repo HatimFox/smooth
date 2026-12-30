@@ -311,6 +311,34 @@ pub fn sticker_rect(screen_w: f32, screen_h: f32, anchor: Rect, w: f32, h: f32, 
     rect(x.round(), y.round(), w, h)
 }
 
+/// Computes the clamped logical rectangle for the floating companion pill anchored beside `panel`.
+/// Places the pill cleanly below `panel` when space allows, otherwise flips above `panel`.
+pub fn pill_for_panel(screen_w: f32, screen_h: f32, pill_w: f32, pill_h: f32, panel: Rect, margin: f32) -> Rect {
+    let max_x = (screen_w - pill_w - margin).max(margin);
+    let max_y = (screen_h - pill_h - margin).max(margin);
+    let gap = 12.0;
+    let x = (panel.cx() - pill_w / 2.0).clamp(margin, max_x);
+    let below_y = panel.bottom() + gap;
+    let above_y = panel.y - pill_h - gap;
+    let y = if below_y + pill_h <= screen_h - margin {
+        below_y
+    } else if above_y >= margin {
+        above_y
+    } else {
+        (panel.cy() - pill_h / 2.0).clamp(margin, max_y)
+    };
+    rect(x.round(), y.round(), pill_w, pill_h)
+}
+
+/// Nudges a floating HUD coordinate `pos` by `delta` steps (in logical units), clamped inside screen margins.
+pub fn nudge_position(pos: (f32, f32), delta: (i8, i8), step: f32, screen: (f32, f32), item: (f32, f32), margin: f32) -> (f32, f32) {
+    let max_x = (screen.0 - item.0 - margin).max(margin);
+    let max_y = (screen.1 - item.1 - margin).max(margin);
+    let nx = (pos.0 + delta.0 as f32 * step).clamp(margin, max_x).round();
+    let ny = (pos.1 + delta.1 as f32 * step).clamp(margin, max_y).round();
+    (nx, ny)
+}
+
 /// Computes normalized eye gaze `[-1.0, 1.0]` from the companion centre toward the cursor.
 pub fn gaze_towards(cursor_x: f32, cursor_y: f32, eye_cx: f32, eye_cy: f32) -> (f32, f32) {
     let dx = cursor_x - eye_cx;
@@ -1927,5 +1955,17 @@ mod tests {
         assert!(st_top.y >= moved.bottom());
         let st_bot = sticker_rect(1920.0, 1080.0, def, 40.0, 28.0, 8.0, 8.0);
         assert!(st_bot.bottom() <= def.y);
+
+        // Keyboard nudging moves smoothly by step increments and clamps cleanly within screen margins.
+        assert_eq!(nudge_position((100.0, 100.0), (1, -1), 32.0, (1920.0, 1080.0), (58.0, 40.0), 10.0), (132.0, 68.0));
+        assert_eq!(nudge_position((12.0, 12.0), (-1, -1), 32.0, (1920.0, 1080.0), (58.0, 40.0), 10.0), (10.0, 10.0));
+        assert_eq!(nudge_position((1850.0, 1030.0), (1, 1), 32.0, (1920.0, 1080.0), (58.0, 40.0), 10.0), (1852.0, 1030.0));
+
+        // Floating pill follows a moved chat panel below it when space allows, or flips above near the bottom edge.
+        let pill_below = pill_for_panel(1920.0, 1080.0, 58.0, 40.0, saved, 10.0);
+        assert_eq!((pill_below.y, pill_below.cx().round()), (saved.bottom() + 12.0, saved.cx().round()));
+        let low_panel = rect(400.0, 574.0, 436.0, 496.0);
+        let pill_above = pill_for_panel(1920.0, 1080.0, 58.0, 40.0, low_panel, 10.0);
+        assert_eq!(pill_above.bottom(), low_panel.y - 12.0);
     }
 }

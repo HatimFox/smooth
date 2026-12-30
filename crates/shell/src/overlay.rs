@@ -184,16 +184,23 @@ pub struct Overlay {
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
+    /// `true` when `self.input` has `WS_EX_TRANSPARENT` enabled so all pointer events pass straight through.
+    click_through: bool,
     hide_at: Option<Instant>,
 }
 
 impl Overlay {
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
-        let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
+        let (show, input) = win::pair(m.x, m.y, m.w, m.h, st.cfg.companion.hide_from_capture)?;
         Self::inside(gfx, st, m, show, input).inspect_err(|_| {
             win::destroy(input);
             win::destroy(show);
         })
+    }
+    /// Toggles `WDA_EXCLUDEFROMCAPTURE` dynamically on this screen's overlay windows.
+    pub fn set_capture_excluded(&self, exclude: bool) {
+        let _ = win::set_capture_excluded(self.show, exclude);
+        let _ = win::set_capture_excluded(self.input, exclude);
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
         let scale = m.scale * st.cfg.general.size.factor();
@@ -250,6 +257,7 @@ impl Overlay {
             alone: false,
             unseen: false,
             kept_off: false,
+            click_through: false,
             hide_at: None,
         };
         win::visible(show, true);
@@ -422,11 +430,12 @@ impl Overlay {
             match old.iter().position(|b| b.0 == *i) {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
-                    let held = shown.held.is_some_and(|h| h.0 == *i) || (floating_comp && shown.float_pos.is_some());
+                    let held = shown.held.is_some_and(|h| h.0 == *i) || (floating_comp && shown.float_pos.is_some() && shown.panel_pos.is_none());
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
                     // Growing swings a little, going back does not.
                     let spring = match panel {
                         _ if held || unseen => None,
+                        _ if floating_comp && shown.panel_pos.is_some() => motion.follow(),
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
@@ -485,7 +494,7 @@ impl Overlay {
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
                 What::Companion if st.cfg.companion.floating || shown.panel_pos.is_some() || st.cfg.companion.panel_x.is_some() => {
                     let anchor = comp_rect.unwrap_or(p.from);
-                    let saved = shown.panel_pos.or_else(|| st.cfg.companion.panel_x.zip(st.cfg.companion.panel_y));
+                    let saved = if shown.float_pos.is_some() && shown.panel_pos.is_none() { None } else { shown.panel_pos.or_else(|| st.cfg.companion.panel_x.zip(st.cfg.companion.panel_y)) };
                     smooth_core::companion::floating_panel_rect(cx.ctx.w, cx.ctx.h, s.0, s.1, anchor, saved, layout::MARGIN)
                 }
                 What::Menu(Menu::InputLanguage) => {
@@ -707,6 +716,7 @@ impl Overlay {
                 }
             }
         }
+        let comp_pass = st.cfg.companion.floating && st.cfg.companion.click_through;
         let resting: Vec<Rect> = self
             .bar
             .iter()
@@ -717,9 +727,16 @@ impl Overlay {
             let r = px(r, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.shows_island(st, b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
+        let interactive_bar = self.bar.iter().filter(|b| self.shows_island(st, b.0) && !(comp_pass && b.0 == Island::Companion)).map(|b| &b.1);
+        let interactive_pop = self.pop.as_ref().filter(|p| !(comp_pass && p.what == What::Companion));
+        for s in interactive_bar.chain([interactive_pop, self.sheet.as_ref(), self.menu.as_ref()].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(&s.what, s.rect.h) * k) as i32));
+        }
+        let full_pass = v.is_empty();
+        if full_pass != self.click_through {
+            win::set_click_through(self.input, full_pass);
+            self.click_through = full_pass;
         }
         if v != self.region {
             let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
@@ -792,16 +809,21 @@ impl Overlay {
         }?;
         Some(f(&cx, surface))
     }
-    /// Whether `i` is currently visible on this screen (including a freely floating companion when the bar hides).
+    /// Whether `i` is currently visible on this screen (including a freely floating companion above fullscreen/hidden bars).
     fn shows_island(&self, st: &State, i: Island) -> bool {
-        self.side.shows(i) || (i == Island::Companion && st.cfg.companion.floating && self.side != Side::Gone && !self.kept_off)
+        self.side.shows(i) || (i == Island::Companion && st.cfg.companion.floating && self.side != Side::Gone)
     }
 
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
-        let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop];
-        // A floating companion sits above all taskbar islands; an open panel covers its neighbours.
-        let (float_comp, others): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.shows_island(st, b.0)).partition(|b| b.0 == Island::Companion && st.cfg.companion.floating);
+        let comp_pass = st.cfg.companion.floating && st.cfg.companion.click_through;
+        let mut slots = vec![Slot::Menu, Slot::Sheet];
+        if !(comp_pass && self.pop.as_ref().is_some_and(|p| p.what == What::Companion)) {
+            slots.push(Slot::Pop);
+        }
+        // A floating companion sits above all taskbar islands (unless click-through HUD mode is active).
+        let (float_comp, others): (Vec<_>, Vec<_>) =
+            self.bar.iter().filter(|b| self.shows_island(st, b.0) && !(comp_pass && b.0 == Island::Companion)).partition(|b| b.0 == Island::Companion && st.cfg.companion.floating);
         let (open, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(|b| !matches!(b.1.what, What::Island(_)));
         slots.extend(float_comp.into_iter().chain(open).chain(rest).map(|b| Slot::Bar(b.0)));
         slots.into_iter().find_map(|s| {
@@ -904,7 +926,7 @@ impl Overlay {
             self.unseen |= !was.shows(Island::Pill) && self.alone != alone;
             self.alone = alone;
         }
-        let was_shown = |i: Island| was.shows(i) || (i == Island::Companion && st.cfg.companion.floating && was != Side::Gone && !self.kept_off);
+        let was_shown = |i: Island| was.shows(i) || (i == Island::Companion && st.cfg.companion.floating && was != Side::Gone);
         let now_shown = |i: Island| self.shows_island(st, i);
         let time = self.carry(st, motion, from, |i| Some(now_shown(i)).filter(|on| *on != was_shown(i)));
         if (was == Side::Here) != (side == Side::Here) {

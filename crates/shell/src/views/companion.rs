@@ -730,8 +730,14 @@ pub fn draw_panel(ui: &mut Ui) {
     }
     head.cut_right(6.0);
     ui.text(tr("Companion"), rect(head.x, head.y + 3.0, head.w, 22.0), 16.0, 600, c.text);
-    let sub = if st.chat_busy { tr("Thinking…").to_string() } else { brain_summary(&st.cfg.companion) };
-    ui.text(&sub, rect(head.x, head.y + 24.0, head.w, 18.0), 12.0, 400, if st.chat_busy { c.accent } else { c.dim });
+    let sub = if st.chat_busy {
+        tr("Thinking…").to_string()
+    } else if st.hud_type_mode {
+        tr("HUD Type Mode · Esc to exit").to_string()
+    } else {
+        brain_summary(&st.cfg.companion)
+    };
+    ui.text(&sub, rect(head.x, head.y + 24.0, head.w, 18.0), 12.0, if st.hud_type_mode { 600 } else { 400 }, if st.chat_busy || st.hud_type_mode { c.accent } else { c.dim });
 
     // Bottom composer row (text field + send button).
     let mut composer = a.cut_bottom(40.0);
@@ -739,6 +745,11 @@ pub fn draw_panel(ui: &mut Ui) {
     let send = composer.cut_right(40.0);
     composer.cut_right(8.0);
     ui.field(composer, Field::Companion, tr("Ask anything…"), None, 13.0);
+    if st.hud_type_mode {
+        let rad = (composer.h / 2.0).min(14.0);
+        ui.p.stroke(composer.inset(-1.5, -1.5), rad + 1.5, 3.0, c.accent.alpha(if c.dark { 0.28 } else { 0.22 }));
+        ui.p.stroke(composer, rad, 1.5, c.accent);
+    }
     ui.button(send, Some(g::RIGHT), "", if st.chat_busy { Kind::Normal } else { Kind::Primary }, Act::Submit(Field::Companion));
 
     // Quick-action chips right above the composer (sized proportionally so long translations never clip).

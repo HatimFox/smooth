@@ -507,6 +507,8 @@ pub struct State {
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
+    /// True when focus-free HUD Type Mode is capturing keystrokes into `Field::Companion` via `WH_KEYBOARD_LL`.
+    pub hud_type_mode: bool,
     pub results: Vec<Hit>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
@@ -616,6 +618,7 @@ impl State {
             month: false,
             drafts: Default::default(),
             field: None,
+            hud_type_mode: false,
             results: vec![],
             clips: vec![],
             sort: Sort::All,

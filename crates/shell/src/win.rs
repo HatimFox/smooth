@@ -331,7 +331,11 @@ pub fn host() -> Result<isize> {
 /// A pair of windows for one screen: one covering it that shows things and lets every click through,
 /// and one invisible window sized tightly to its active region so fullscreen detectors (such as live
 /// wallpaper engines and Windows itself) do not mistake a focused panel for a fullscreen app.
-pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
+///
+/// Both windows initialize with `WS_EX_TOPMOST` and `WS_EX_NOACTIVATE` (with `WM_MOUSEACTIVATE`
+/// returning `MA_NOACTIVATE`) so interactions stay non-intrusive, and apply `WDA_EXCLUDEFROMCAPTURE`
+/// when privacy / stream-safe mode (`exclude_capture`) is enabled.
+pub fn pair(x: i32, y: i32, w: i32, h: i32, exclude_capture: bool) -> Result<(isize, isize)> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
         let common = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
@@ -348,8 +352,33 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
             let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
             // Neither shows up in Win+Tab, and "show desktop" leaves them alone.
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+            if exclude_capture {
+                let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            }
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
         Ok((id(show), id(input)))
+    }
+}
+/// Excludes `h` from screen sharing, recording, and screenshots (`WDA_EXCLUDEFROMCAPTURE`), or restores capture (`WDA_NONE`).
+pub fn set_capture_excluded(h: isize, exclude: bool) -> bool {
+    unsafe { SetWindowDisplayAffinity(hwnd(h), if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }).is_ok() }
+}
+/// Toggles `WS_EX_TRANSPARENT | WS_EX_LAYERED` on an overlay input window so mouse hover and clicks
+/// pass straight through to underlying applications without interrupting them.
+pub fn set_click_through(h: isize, on: bool) {
+    unsafe {
+        let w = hwnd(h);
+        let cur = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+        let flags = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+        let next = if on { cur | flags } else { cur & !flags };
+        if next != cur {
+            SetWindowLongW(w, GWL_EXSTYLE, next as i32);
+            if on {
+                let _ = SetLayeredWindowAttributes(w, COLORREF(0), 255, LWA_ALPHA);
+            }
+            let _ = SetWindowPos(w, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
     }
 }
 /// Move and resize a window without activating or redrawing it.

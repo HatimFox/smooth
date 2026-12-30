@@ -336,7 +336,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
-        let on = self.st.field == Some(f);
+        let on = self.st.field == Some(f) || (f == Field::Companion && self.st.hud_type_mode);
         self.p.fill(r, (r.h / 2.0).min(14.0), if on { self.c.raised } else { self.c.well });
         let mut a = r.inset(14.0, 0.0);
         if let Some(gl) = glyph {
@@ -352,7 +352,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn edit(&mut self, a: Rect, f: Field, placeholder: &str, size: f32) {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
-        let on = self.st.field == Some(f);
+        let on = self.st.field == Some(f) || (f == Field::Companion && self.st.hud_type_mode);
         let secret = f == Field::CompanionApiKey || (f == Field::WifiPassword && !self.st.wifi_ui.show_password);
         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
         let shown = mask(if on { t.display_text() } else { t.text.clone() });

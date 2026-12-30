@@ -283,6 +283,15 @@ fn rows(l: &mut List, p: Page) {
                     c.companion.panel_y = None;
                 }
             });
+            l.toggle(tr("Hide from screen capture"), tr("Keep the overlay hidden during screen sharing, recording, and streaming"), cfg.companion.hide_from_capture, |c| {
+                c.companion.hide_from_capture ^= true;
+            });
+            l.toggle(tr("Click-through HUD"), tr("Pass mouse hover and clicks through the floating companion (Ctrl+Shift+Alt+T)"), cfg.companion.click_through, |c| {
+                c.companion.click_through ^= true;
+                if c.companion.click_through {
+                    c.companion.floating = true;
+                }
+            });
             l.pick(
                 tr("Eye style"),
                 "",
@@ -410,12 +419,19 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + V", tr("What you copied")),
                 ("Win + Ctrl + V", tr("Sound")),
                 ("Win + C", tr("Companion chat")),
+                ("Ctrl + Shift + Alt + T", tr("Toggle companion click-through")),
+                ("Ctrl + Shift + Alt + C", tr("Toggle floating companion chat")),
+                ("Ctrl + Shift + Alt + I", tr("Toggle companion HUD typing")),
+                ("Ctrl + Shift + Alt + ↑↓←→", tr("Move floating companion HUD")),
+                ("Ctrl + Shift + Alt + PgUp/PgDn", tr("Scroll companion chat")),
+                ("Ctrl + Shift + Alt + E", tr("Explain clipboard with companion")),
+                ("Ctrl + Shift + Alt + R", tr("Translate clipboard with companion")),
                 ("Alt + Tab", tr("Switch windows")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
                 ("Esc", tr("Close")),
             ] {
-                if let Some(q) = l.row(t, "", 190.0) {
-                    let w = l.ui.p.measure(k, 12.5, 600) + 20.0;
+                let w = l.ui.p.measure(k, 12.5, 600) + 20.0;
+                if let Some(q) = l.row(t, "", w.max(190.0)) {
                     let r = rect(q.right() - w, q.cy() - 13.0, w, 26.0);
                     l.ui.p.fill(r, 8.0, l.ui.c.track);
                     l.ui.center(k, r, 12.5, 600, l.ui.c.dim);

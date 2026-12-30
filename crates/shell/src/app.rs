@@ -1606,7 +1606,9 @@ impl App {
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let companion = self.st.cfg.bar.order.contains(&Island::Companion);
         keys::COMPANION.store(on && g.win_key && companion, Relaxed);
-        if win_only || alt_tab || media || on && (g.win_key || clips) {
+        let companion_hud = !self.run.trial && companion;
+        keys::COMPANION_HUD.store(companion_hud, Relaxed);
+        if win_only || alt_tab || media || companion_hud || on && (g.win_key || clips) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -1849,18 +1851,22 @@ impl App {
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let floating_chat = self.st.cfg.companion.floating && self.shown.panel.as_ref().is_some_and(|p| p.monitor == id && p.what == What::Companion);
             let floating_comp = self.st.cfg.companion.floating && self.st.cfg.bar.order.contains(&Island::Companion) && (self.st.main == 0 || id == self.st.main);
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id),
-                used: panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id) || (floating_comp && !full),
+                used: panel == Some(false) && !shot && !floating_chat || panel.is_none() && menu,
+                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id) || floating_chat || (floating_comp && !self.game),
                 news: pointed || shot || self.news(full),
             });
             if s.side != side {
                 let from = self.along(&self.screens[n]);
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
+            }
+            if (floating_comp || floating_chat) && !self.game && full {
+                self.screens[n].raise();
             }
             if pointed {
                 self.after(Tick::Look, 400);
@@ -2017,6 +2023,9 @@ impl App {
         self.st.monitor = monitor;
         self.focus = None;
         self.set_field(None);
+        if what != What::Companion {
+            self.set_hud_type_mode(false);
+        }
         if fresh {
             self.switch_cursor = matches!(what, What::Switcher).then(|| self.pointer());
         }
@@ -2025,8 +2034,15 @@ impl App {
         }
         self.dirty |= topic::VIEW;
         // A game can keep recentering the pointer until it loses foreground focus.
+        // A floating companion chat window opens non-activating (`WS_EX_NOACTIVATE`) so it never steals focus
+        // from active games, browsers, or editors until the user clicks its text box to type.
+        let non_activating = what == What::Companion && self.st.cfg.companion.floating;
         let switcher = what == What::Switcher;
-        if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(front).is_some() || win::cursor_confined()) {
+        if non_activating {
+            if let Some(s) = self.screen(monitor) {
+                s.raise();
+            }
+        } else if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(front).is_some() || win::cursor_confined()) {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 if front != h {
                     if !minimize_game && !self.screens.iter().any(|s| s.input == front) {
@@ -2101,7 +2117,9 @@ impl App {
                 self.dirty |= topic::DESKTOPS;
             }
             What::Companion => {
-                self.set_field(Some(Field::Companion));
+                if !self.st.cfg.companion.floating {
+                    self.set_field(Some(Field::Companion));
+                }
                 self.reveal = true;
                 if self.st.cfg.companion.provider == smooth_core::config::CompanionProvider::Ollama && self.st.ollama_models.is_empty() {
                     jobs::ollama_models(&self.link, &self.st.cfg.companion);
@@ -2154,6 +2172,7 @@ impl App {
         }
         self.commit_field();
         self.set_field(None);
+        self.set_hud_type_mode(false);
         self.forget_password();
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
@@ -2600,8 +2619,16 @@ impl App {
         if was.bar.order != now.bar.order {
             self.follow_phone();
         }
-        if was.companion.floating != now.companion.floating {
+        if was.companion.floating != now.companion.floating || was.companion.click_through != now.companion.click_through {
+            if was.companion.click_through && !now.companion.click_through {
+                self.set_hud_type_mode(false);
+            }
             self.look_around();
+        }
+        if was.companion.hide_from_capture != now.companion.hide_from_capture {
+            for s in &self.screens {
+                s.set_capture_excluded(now.companion.hide_from_capture);
+            }
         }
         if (was.bar.order != now.bar.order || was.bar.disk != now.bar.disk) && now.bar.order.contains(&Island::Disk) {
             self.later(Tick::Stats, 0);
@@ -3120,6 +3147,13 @@ impl App {
                         c.companion.panel_y = None;
                     }
                 }),
+                AgentAction::CompanionHideFromCapture(on) => self.set(move |c| c.companion.hide_from_capture = on),
+                AgentAction::CompanionClickThrough(on) => self.set(move |c| {
+                    c.companion.click_through = on;
+                    if on {
+                        c.companion.floating = true;
+                    }
+                }),
                 AgentAction::ClearChat => {
                     self.companion_clear();
                     cleared = true;
@@ -3191,11 +3225,94 @@ impl App {
     }
 
     pub fn companion_quick(&mut self, kind: smooth_core::ai_chat::QuickPrompt) {
+        self.companion_quick_inner(kind, true);
+    }
+
+    /// Triggers a clipboard-based Companion quick action via global hotkey without stealing focus.
+    pub fn companion_hud_quick(&mut self, kind: smooth_core::ai_chat::QuickPrompt) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) {
+            return;
+        }
+        if self.panel() != Some(&What::Companion) {
+            if !self.st.cfg.companion.floating {
+                self.set(|c| c.companion.floating = true);
+            }
+            self.open(What::Companion, Some(self.st.main), None);
+        }
+        self.companion_quick_inner(kind, false);
+    }
+
+    /// Toggles focus-free HUD Type Mode so `WH_KEYBOARD_LL` routes typing straight into `Field::Companion`.
+    pub fn set_hud_type_mode(&mut self, on: bool) {
+        let on = on && self.panel() == Some(&What::Companion);
+        keys::COMPANION_TYPING.store(on, Relaxed);
+        if self.st.hud_type_mode != on {
+            self.st.hud_type_mode = on;
+            if on {
+                self.st.drafts.entry(Field::Companion).or_default();
+            }
+            self.dirty |= topic::EDIT | topic::VIEW;
+        }
+    }
+
+    /// Nudges the floating Companion HUD smoothly with `Ctrl+Shift+Alt+Arrow` and persists the new position.
+    pub fn companion_hud_nudge(&mut self, dx: i8, dy: i8) {
+        if !self.st.cfg.bar.order.contains(&Island::Companion) {
+            return;
+        }
+        let Some(ctx) = self.screens.iter().find(|s| s.m.id == self.st.main).or_else(|| self.screens.first()).map(|s| s.ctx) else { return };
+        const STEP: f32 = 32.0;
+        if self.panel() == Some(&What::Companion) {
+            if let Some((px, py)) = self.st.cfg.companion.panel_x.zip(self.st.cfg.companion.panel_y) {
+                let (pw, ph) = crate::views::companion::panel_size(ctx);
+                let (nx, ny) = smooth_core::companion::nudge_position((px, py), (dx, dy), STEP, (ctx.w, ctx.h), (pw, ph), crate::layout::MARGIN);
+                let pill = smooth_core::companion::pill_for_panel(ctx.w, ctx.h, crate::views::companion::W, crate::views::bar::H, rect(nx, ny, pw, ph), crate::layout::MARGIN);
+                self.set(move |c| {
+                    c.companion.floating = true;
+                    c.companion.panel_x = Some(nx);
+                    c.companion.panel_y = Some(ny);
+                    c.companion.float_x = pill.x;
+                    c.companion.float_y = pill.y;
+                });
+                return;
+            }
+        }
+        let cur = smooth_core::companion::floating_pill_rect(
+            ctx.w,
+            ctx.h,
+            crate::views::companion::W,
+            crate::views::bar::H,
+            self.st.cfg.companion.float_x,
+            self.st.cfg.companion.float_y,
+            crate::layout::MARGIN,
+        );
+        let (nx, ny) = smooth_core::companion::nudge_position((cur.x, cur.y), (dx, dy), STEP, (ctx.w, ctx.h), (cur.w, cur.h), crate::layout::MARGIN);
+        self.set(move |c| {
+            c.companion.floating = true;
+            c.companion.float_x = nx;
+            c.companion.float_y = ny;
+            c.companion.panel_x = None;
+            c.companion.panel_y = None;
+        });
+    }
+
+    /// Scrolls the open Companion chat history up (`dir < 0`) or down (`dir > 0`) without stealing focus.
+    pub fn companion_hud_scroll(&mut self, dir: i8) {
+        let Some(monitor) = self.shown.panel.as_ref().filter(|p| p.what == What::Companion).map(|p| p.monitor) else { return };
+        let Some(n) = self.screens.iter().position(|s| s.m.id == monitor) else { return };
+        let by = dir as f32 * 180.0;
+        let _ = self.screens[n].with(&self.st, self.motion, Slot::Pop, |cx, s| {
+            let what = s.what.clone();
+            s.page.scroll(cx, &what, by)
+        });
+    }
+
+    fn companion_quick_inner(&mut self, kind: smooth_core::ai_chat::QuickPrompt, allow_draft: bool) {
         use smooth_core::ai_chat::QuickPrompt;
         if self.st.chat_busy {
             return;
         }
-        let draft = self.st.draft(Field::Companion).trim().to_string();
+        let draft = if allow_draft { self.st.draft(Field::Companion).trim().to_string() } else { String::new() };
         let source = if !draft.is_empty() && kind != QuickPrompt::SendClipboard {
             self.st.drafts.insert(Field::Companion, TextBox::default());
             self.dirty |= topic::EDIT;
