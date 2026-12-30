@@ -224,6 +224,7 @@ fn rows(l: &mut List, p: Page) {
                 tr("Live blurs what is behind; wallpaper costs less"),
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
+            l.pick(tr("Bar style"), "", picks!(cfg.look.bar_style, look.bar_style; tr("Islands") => BarStyle::Islands, tr("Dock") => BarStyle::Dock, tr("Full") => BarStyle::Full));
             if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
                 l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);

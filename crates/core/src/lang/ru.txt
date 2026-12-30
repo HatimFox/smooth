@@ -677,3 +677,6 @@ Drop here to send = Отпустите здесь для отправки
 No phone found = Телефон не найден
 Connect it in Phone Link or over Bluetooth = Подключите его через «Связь с телефоном» или Bluetooth
 These files could not be sent = Не удалось отправить эти файлы
+Bar style = Стиль панели
+Dock = Док
+Full = На всю ширину

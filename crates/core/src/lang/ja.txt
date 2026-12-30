@@ -680,3 +680,6 @@ Drop here to send = ここにドロップして送信
 No phone found = スマートフォンが見つかりません
 Connect it in Phone Link or over Bluetooth = スマートフォン連携または Bluetooth で接続してください
 These files could not be sent = これらのファイルを送信できませんでした
+Bar style = バーのスタイル
+Dock = ドック
+Full = フル幅

@@ -679,3 +679,6 @@ Drop here to send = 여기에 놓아 보내기
 No phone found = 휴대폰을 찾을 수 없음
 Connect it in Phone Link or over Bluetooth = 휴대폰과 연결 또는 Bluetooth로 연결하세요
 These files could not be sent = 이 파일을 보낼 수 없습니다
+Bar style = 표시줄 스타일
+Dock = 독
+Full = 전체 너비

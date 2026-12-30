@@ -88,6 +88,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "bar-dock" => {
+            st.cfg.look.bar_style = smooth_core::config::BarStyle::Dock;
+            return Some(vec![]);
+        }
+        "bar-full" => {
+            st.cfg.look.bar_style = smooth_core::config::BarStyle::Full;
+            return Some(vec![]);
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
@@ -720,11 +728,24 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
         match list.first() {
             None => {
                 let all = layout::islands(st, sh, &mut ctx, None);
-                for (i, r) in all {
-                    let r = r.offset(0.0, h - ctx.h);
-                    let what = What::Island(i);
-                    glass(p, st, r, views::radius(&what, r.h));
-                    view(p, st, ctx, &what, r);
+                if let Some((sr, rad, shadow)) = layout::bar_shell(st, ctx, &all) {
+                    let sr = sr.offset(0.0, h - ctx.h);
+                    if shadow {
+                        glass(p, st, sr, rad);
+                    } else {
+                        p.fill_gradient(sr, rad, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
+                        p.stroke(sr, rad, 1.0, st.pal.rim);
+                    }
+                    for (i, r) in all {
+                        view(p, st, ctx, &What::Island(i), r.offset(0.0, h - ctx.h));
+                    }
+                } else {
+                    for (i, r) in all {
+                        let r = r.offset(0.0, h - ctx.h);
+                        let what = What::Island(i);
+                        glass(p, st, r, views::radius(&what, r.h));
+                        view(p, st, ctx, &what, r);
+                    }
                 }
             }
             Some(x) => {

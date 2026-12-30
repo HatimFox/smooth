@@ -678,3 +678,6 @@ Drop here to send = Ejtsd ide a küldéshez
 No phone found = Nincs telefon
 Connect it in Phone Link or over Bluetooth = Csatlakoztasd a Telefonkapcsolatban vagy Bluetoothon
 These files could not be sent = Ezeket a fájlokat nem sikerült elküldeni
+Bar style = Sáv stílusa
+Dock = Dokk
+Full = Teljes szélesség

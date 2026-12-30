@@ -680,3 +680,6 @@ Drop here to send = 拖放到這裡以傳送
 No phone found = 找不到手機
 Connect it in Phone Link or over Bluetooth = 請透過「手機連結」或藍牙連線
 These files could not be sent = 無法傳送這些檔案
+Bar style = 工作列樣式
+Dock = 停駐列
+Full = 全寬

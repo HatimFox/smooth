@@ -3,19 +3,67 @@ use crate::state::State;
 use crate::ui::Ctx;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
-use smooth_core::config::{Edge, Island};
+use smooth_core::config::{BarStyle, Edge, Island};
 use smooth_core::layout::{fit_apps, grow, row, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
 
 pub const GAP: f32 = 8.0;
+/// Tighter spacing between islands when they share one unified Dock or Full-width bar.
+pub const UNIFIED_GAP: f32 = 4.0;
+/// Horizontal padding around the islands inside a floating macOS-style Dock.
+pub const DOCK_PAD: f32 = 6.0;
 pub const MARGIN: f32 = 8.0;
-/// The strip kept free for the bar.
+/// Flush height of the full-width Windows 11-style taskbar.
+pub const FULL_H: f32 = 48.0;
+/// The strip kept free for the floating bar (Islands / Dock).
 pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
+
+/// Reserved edge height for the current bar style.
+pub fn strip(st: &State) -> f32 {
+    if st.cfg.look.bar_style == BarStyle::Full {
+        FULL_H
+    } else {
+        STRIP
+    }
+}
+
+/// Shape of the single unified bar backdrop `(rect, corner_radius, cast_shadow)` for `Dock` and `Full` modes.
+/// Returns `None` in `Islands` mode where each island has its own glass.
+pub fn bar_shell(st: &State, ctx: Ctx, places: &[(Island, Rect)]) -> Option<(Rect, f32, bool)> {
+    let bottom = st.cfg.bar.edge == Edge::Bottom;
+    match st.cfg.look.bar_style {
+        BarStyle::Islands => None,
+        BarStyle::Dock => {
+            let (mut min_x, mut max_r) = (f32::MAX, f32::MIN);
+            for (_, r) in places {
+                min_x = min_x.min(r.x);
+                max_r = max_r.max(r.right());
+            }
+            if min_x > max_r {
+                return None;
+            }
+            let h = bar::pill_height(st);
+            let left = (min_x - DOCK_PAD).max(MARGIN).floor();
+            let right = (max_r + DOCK_PAD).min(ctx.w - MARGIN).ceil();
+            let w = (right - left).max(h);
+            let y = if bottom { ctx.h - MARGIN - h } else { MARGIN };
+            Some((rect(left, y, w, h), (h / 2.0).min(24.0), true))
+        }
+        BarStyle::Full => {
+            let h = bar::pill_height(st).max(FULL_H);
+            let y = if bottom { ctx.h - h } else { 0.0 };
+            Some((rect(0.0, y, ctx.w, h), 0.0, false))
+        }
+    }
+}
 
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
+    let style = st.cfg.look.bar_style;
+    let gap = if style == BarStyle::Islands { GAP } else { UNIFIED_GAP };
+    let edge_margin = if style == BarStyle::Dock { MARGIN + DOCK_PAD } else { MARGIN };
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
@@ -26,8 +74,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     // The apps take what the others leave.
     let n = st.tasks_on(ctx.monitor).len();
     loop {
-        let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
-        let (least, room) = (10.0 + bar::SLOT * 2.0, ctx.w - MARGIN * 2.0 - others);
+        let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + gap).sum();
+        let (least, room) = (10.0 + bar::SLOT * 2.0, ctx.w - edge_margin * 2.0 - others);
         ctx.apps = fit_apps(n, bar::SLOT, least, room);
         if ctx.apps >= n.min(4) && room >= least {
             break;
@@ -40,20 +88,23 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    // At either end of the row, the Show Desktop button goes to that corner (far left or far right). The rest stays in the middle.
-    let corner_left = items.first().is_some_and(|i| i.kind == Island::ShowDesktop);
+    // In Islands and Full modes, Show Desktop pins to its outer corner; in Dock mode it stays inside the single floating dock.
+    let split_corner = style != BarStyle::Dock;
+    let corner_left = split_corner && items.first().is_some_and(|i| i.kind == Island::ShowDesktop);
     let corner = if corner_left {
         let i = items.remove(0);
         Some(Placed { kind: i.kind, x: MARGIN, w: i.w })
-    } else {
+    } else if split_corner {
         items.pop_if(|i| i.kind == Island::ShowDesktop).map(|i| Placed { kind: i.kind, x: (ctx.w - MARGIN - i.w).floor(), w: i.w })
+    } else {
+        None
     };
-    let mut placed = row(&items, ctx.w, GAP);
+    let mut placed = row(&items, ctx.w, gap);
     let fits_corner = |placed: &[Placed<Island>], c: &Placed<Island>| {
         if corner_left {
-            placed.first().is_none_or(|p| c.x + c.w + GAP <= p.x)
+            placed.first().is_none_or(|p| c.x + c.w + gap <= p.x)
         } else {
-            placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x)
+            placed.last().is_none_or(|p| p.x + p.w + gap <= c.x)
         }
     };
     let corner = corner.filter(|c| {
@@ -64,7 +115,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             } else {
                 items.push(Item { kind: c.kind, w: c.w });
             }
-            placed = row(&items, ctx.w, GAP);
+            placed = row(&items, ctx.w, gap);
         }
         room
     });
@@ -76,7 +127,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             Ordering::Equal => 0.5,
             Ordering::Greater => 0.0,
         };
-        placed = grow(&placed, i, s.0, hold, ctx.w, GAP, MARGIN);
+        placed = grow(&placed, i, s.0, hold, ctx.w, gap, edge_margin);
     }
     // Like everything next to a panel, it leaves when there is no room for both.
     if let Some(c) = corner.filter(|c| fits_corner(&placed, c)) {
@@ -95,8 +146,27 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             _ if p.kind == Island::Pill => bar::pill_height(st),
             _ => bar::H,
         };
-        // Panels grow away from the edge.
-        (p.kind, rect(p.x, if bottom { line + rest / 2.0 - h } else { line - rest / 2.0 }, p.w, h))
+        let y = match style {
+            BarStyle::Islands => {
+                // Panels grow away from the edge.
+                if bottom {
+                    line + rest / 2.0 - h
+                } else {
+                    line - rest / 2.0
+                }
+            }
+            BarStyle::Dock => {
+                let shell_h = bar::pill_height(st);
+                let top = if bottom { ctx.h - MARGIN - shell_h } else { MARGIN };
+                top + (shell_h - h) / 2.0
+            }
+            BarStyle::Full => {
+                let shell_h = bar::pill_height(st).max(FULL_H);
+                let top = if bottom { ctx.h - shell_h } else { 0.0 };
+                top + (shell_h - h) / 2.0
+            }
+        };
+        (p.kind, rect(p.x, y, p.w, h))
     };
     placed.into_iter().map(place).collect()
 }
@@ -104,7 +174,11 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
 /// Keep the whole row clear, even when a notification makes the pill taller.
 pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     let gap = if st.cfg.bar.magnify { 16.0 } else { 10.0 };
-    let inset = MARGIN + bar::pill_height(st) + gap;
+    let bar_h = match st.cfg.look.bar_style {
+        BarStyle::Full => bar::pill_height(st).max(FULL_H),
+        _ => MARGIN + bar::pill_height(st),
+    };
+    let inset = bar_h + gap;
     let w = size.0.min((ctx.w - 2.0 * MARGIN).max(1.0));
     let h = size.1.min((ctx.h - inset - MARGIN).max(1.0));
     let x = (from.cx() - w / 2.0).clamp(MARGIN, (ctx.w - w - MARGIN).max(MARGIN));
@@ -115,15 +189,17 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
-    let bottom = ctx.h - MARGIN - bar::PILL_H;
-    let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(MARGIN + bar::PILL_H - 3.0) + gap };
+    let floor = if st.cfg.look.bar_style == BarStyle::Full { FULL_H } else { MARGIN + bar::PILL_H };
+    let bottom = ctx.h - floor;
+    let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(floor - 3.0) + gap };
     rect(x, y.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
 }
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
     let bottom = st.cfg.bar.edge == Edge::Bottom;
-    if if bottom { y > ctx.h - STRIP } else { y < STRIP } {
-        return above(st, ctx, rect(x, if bottom { ctx.h - STRIP } else { STRIP }, 0.0, 0.0), s, 4.0);
+    let band = strip(st);
+    if if bottom { y > ctx.h - band } else { y < band } {
+        return above(st, ctx, rect(x, if bottom { ctx.h - band } else { band }, 0.0, 0.0), s, 4.0);
     }
     let top = if y + s.1 > ctx.h - MARGIN { y - s.1 } else { y };
     rect(x.clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN)), top.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
@@ -267,6 +343,36 @@ mod tests {
             assert!(first.x >= MARGIN && (first.x - (w - last.right())).abs() <= 1.0, "{first:?} {last:?} on {w}");
         }
     }
+    #[test]
+    fn dock_and_full_styles_wrap_islands_in_a_single_shell() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        st.cfg.bar.add_island(Island::ShowDesktop);
+
+        // Islands: no unified shell.
+        let v = islands(&st, &sh, &mut ctx, None);
+        assert!(bar_shell(&st, ctx, &v).is_none());
+
+        // Dock: one floating rounded piece spanning all islands including ShowDesktop.
+        st.cfg.look.bar_style = BarStyle::Dock;
+        let v = islands(&st, &sh, &mut ctx, None);
+        let (r, rad, shadow) = bar_shell(&st, ctx, &v).unwrap();
+        assert!(shadow);
+        assert!(rad > 18.0);
+        assert!(r.x >= MARGIN && r.right() <= ctx.w - MARGIN);
+        assert_eq!(r.bottom(), ctx.h - MARGIN);
+        // Every island sits inside the unified dock.
+        assert!(v.iter().all(|(_, ir)| ir.x >= r.x && ir.right() <= r.right()));
+
+        // Full: flush edge-to-edge full-width Windows 11-style bar without drop shadow.
+        st.cfg.look.bar_style = BarStyle::Full;
+        let v = islands(&st, &sh, &mut ctx, None);
+        let (r, rad, shadow) = bar_shell(&st, ctx, &v).unwrap();
+        assert!(!shadow);
+        assert_eq!((r.x, r.w, r.h, r.bottom(), rad), (0.0, ctx.w, FULL_H, ctx.h, 0.0));
+        assert_eq!(strip(&st), FULL_H);
+    }
+
     #[test]
     fn panels_and_menus_stay_on_the_screen() {
         let (ctx, st) = screen(1366.0, 768.0);

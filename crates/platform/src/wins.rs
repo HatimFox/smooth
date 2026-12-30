@@ -201,6 +201,10 @@ pub fn pid(h: HWND) -> u32 {
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
+/// Whether `h` is the Windows desktop or native taskbar shell window.
+pub fn is_desktop(h: isize) -> bool {
+    h != 0 && matches!(class(hwnd(h)).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
 pub fn is_minimized(h: isize) -> bool {
     unsafe { IsIconic(hwnd(h)).as_bool() }
 }

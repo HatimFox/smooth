@@ -677,3 +677,6 @@ Drop here to send = Rilascia qui per inviare
 No phone found = Nessun telefono trovato
 Connect it in Phone Link or over Bluetooth = Collegalo in Collegamento al telefono o via Bluetooth
 These files could not be sent = Impossibile inviare questi file
+Bar style = Stile della barra
+Dock = Dock
+Full = Intera larghezza

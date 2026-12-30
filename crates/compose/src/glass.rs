@@ -203,6 +203,10 @@ pub struct Glass {
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
     gooey: Cell<Option<Gooey>>,
+    /// Whether this glass draws its own backdrop/tint/rim/shadow (false for islands inside a unified dock/full bar).
+    shell: Cell<bool>,
+    /// Whether the drop shadow is suppressed (e.g. edge-to-edge full-width taskbar).
+    no_shadow: Cell<bool>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -282,7 +286,33 @@ impl Glass {
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
             gooey: Cell::new(None),
+            shell: Cell::new(true),
+            no_shadow: Cell::new(false),
         })
+    }
+
+    /// Shows or hides this glass's own backdrop, tint, rim and shadow while keeping its content visible.
+    /// Used so resting islands sit cleanly inside one unified Dock or Full-width glass bar.
+    pub fn set_shell(&self, on: bool) -> Result<()> {
+        if self.shell.replace(on) == on {
+            return Ok(());
+        }
+        self.backdrop.SetIsVisible(on)?;
+        self.tint.SetIsVisible(on)?;
+        self.rim.SetIsVisible(on)?;
+        self.shadow.SetIsVisible(on && !self.no_shadow.get() && self.gooey.get().is_none())?;
+        if let Some(f) = &*self.frost.borrow() {
+            f.SetIsVisible(on)?;
+        }
+        Ok(())
+    }
+
+    /// Enables or suppresses the outer drop shadow (suppressed for edge-to-edge full-width bars).
+    pub fn set_shadow(&self, on: bool) -> Result<()> {
+        if self.no_shadow.replace(!on) == !on {
+            return Ok(());
+        }
+        self.shadow.SetIsVisible(on && self.shell.get() && self.gooey.get().is_none())
     }
 
     /// Clip the glass backdrop, tint, content and rim to a liquid-connected multi-card silhouette
@@ -312,7 +342,7 @@ impl Glass {
                 shape.StopAnimation(h!("Offset"))?;
                 shape.SetOffset(Vector2::default())?;
                 shape.SetGeometry(&self.rim_geo)?;
-                self.shadow.SetIsVisible(true)?;
+                self.shadow.SetIsVisible(self.shell.get() && !self.no_shadow.get())?;
             }
         }
         self.gooey.set(spec);
@@ -362,7 +392,7 @@ impl Glass {
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
-            f.SetIsVisible(live)?;
+            f.SetIsVisible(live && self.shell.get())?;
         }
         // The wallpaper is drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);

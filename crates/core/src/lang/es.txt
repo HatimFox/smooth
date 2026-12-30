@@ -680,3 +680,6 @@ Drop here to send = Suelta aquí para enviar
 No phone found = No se encontró ningún teléfono
 Connect it in Phone Link or over Bluetooth = Conéctalo en Enlace Móvil o por Bluetooth
 These files could not be sent = No se pudieron enviar estos archivos
+Bar style = Estilo de barra
+Dock = Dock
+Full = Completa

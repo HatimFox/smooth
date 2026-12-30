@@ -681,3 +681,6 @@ Drop here to send = Solte aqui para enviar
 No phone found = Nenhum telefone encontrado
 Connect it in Phone Link or over Bluetooth = Conecte-o no Vincular ao Celular ou por Bluetooth
 These files could not be sent = Não foi possível enviar estes arquivos
+Bar style = Estilo da barra
+Dock = Dock
+Full = Completa

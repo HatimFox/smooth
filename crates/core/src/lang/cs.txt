@@ -678,3 +678,6 @@ Drop here to send = Pusťte sem k odeslání
 No phone found = Nenalezen žádný telefon
 Connect it in Phone Link or over Bluetooth = Připojte ho v aplikaci Propojení s telefonem nebo přes Bluetooth
 These files could not be sent = Tyto soubory se nepodařilo odeslat
+Bar style = Styl lišty
+Dock = Dok
+Full = Celá šířka

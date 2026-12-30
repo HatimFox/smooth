@@ -50,6 +50,10 @@ choice!(
     DiskShows { Free, Activity }
 );
 choice!(Glass { Live, Wallpaper, Solid });
+choice!(
+    /// How the bar is shaped: separated floating islands, one floating dock (macOS style), or a full-width edge-to-edge bar (Windows 11 style).
+    BarStyle { Islands, Dock, Full }
+);
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
@@ -273,6 +277,7 @@ pub struct General {
 pub struct Look {
     pub theme: Theme,
     pub glass: Glass,
+    pub bar_style: BarStyle,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
     /// `#rrggbb`; empty follows the wallpaper.
@@ -582,6 +587,7 @@ impl Default for Look {
         Self {
             theme: Theme::Auto,
             glass: Glass::Live,
+            bar_style: BarStyle::Islands,
             tint: 0.62,
             accent: String::new(),
             font: String::new(),
@@ -919,6 +925,20 @@ mod tests {
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert_eq!(saved.companion, c.companion);
         assert!(saved.bar.order.contains(&Island::Companion));
+    }
+
+    #[test]
+    fn bar_style_round_trips_and_defaults_to_islands() {
+        let mut c = Config::default();
+        assert_eq!(c.look.bar_style, BarStyle::Islands);
+        for style in [BarStyle::Islands, BarStyle::Dock, BarStyle::Full] {
+            c.look.bar_style = style;
+            let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+            assert_eq!(saved.look.bar_style, style);
+        }
+        // Unknown values fall back cleanly to Islands.
+        let bad = Config::parse("[look]\nbar_style = \"floating-banana\"\n");
+        assert_eq!(bad.look.bar_style, BarStyle::Islands);
     }
 
     #[test]

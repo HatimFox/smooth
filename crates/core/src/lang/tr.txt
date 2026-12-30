@@ -680,3 +680,6 @@ Drop here to send = Göndermek için buraya bırak
 No phone found = Telefon bulunamadı
 Connect it in Phone Link or over Bluetooth = Telefon Bağlantısı veya Bluetooth ile bağlayın
 These files could not be sent = Bu dosyalar gönderilemedi
+Bar style = Çubuk stili
+Dock = Dock
+Full = Tam genişlik

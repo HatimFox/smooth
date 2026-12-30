@@ -678,3 +678,6 @@ Drop here to send = Déposer ici pour envoyer
 No phone found = Aucun téléphone trouvé
 Connect it in Phone Link or over Bluetooth = Connectez-le dans Mobile connecté ou en Bluetooth
 These files could not be sent = Impossible d'envoyer ces fichiers
+Bar style = Style de barre
+Dock = Dock
+Full = Pleine largeur

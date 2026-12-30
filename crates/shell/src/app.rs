@@ -811,7 +811,7 @@ impl App {
             Tick::InputLang => {
                 let changed = self.refresh_input_lang();
                 if let Some((prev, target, fallback)) = self.lang_pending.take() {
-                    if util::input_hkl(target) == prev && fallback && !self.run.hands_off && self.shown.panel.is_none() && !keys::busy() {
+                    if util::input_hkl(target) == prev && fallback && !self.run.hands_off && !self.is_own_window(wins::foreground()) && !keys::busy() {
                         keys::switch_input_language();
                         self.lang_recheck = true;
                         self.later(Tick::InputLang, 120);
@@ -2521,6 +2521,10 @@ impl App {
             if was.look.glass != now.look.glass {
                 self.wallpaper();
             }
+            if was.look.bar_style != now.look.bar_style {
+                self.reserve();
+                self.look_around();
+            }
             self.after(Tick::Restyle, 25);
         }
         if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
@@ -3658,13 +3662,14 @@ impl App {
     fn is_own_window(&self, h: isize) -> bool {
         h != 0 && (h == self.host || self.screens.iter().any(|s| s.input == h))
     }
-    fn input_lang_target(&self) -> isize {
+    fn input_lang_plan(&self) -> smooth_core::input_lang::Target {
         let fg = wins::foreground();
-        if self.is_own_window(fg) && self.st.field.is_none() && self.before != 0 && wins::exists(self.before) {
-            self.before
-        } else {
-            fg
-        }
+        let before = (self.before != 0 && wins::exists(self.before)).then_some(self.before);
+        let before_is_desktop = before.is_some_and(wins::is_desktop);
+        smooth_core::input_lang::resolve_target(fg, self.is_own_window(fg), before, before_is_desktop, util::per_window_input_language(), self.st.field.is_some())
+    }
+    fn input_lang_target(&self) -> isize {
+        self.input_lang_plan().primary
     }
     pub fn refresh_input_lang(&mut self) -> bool {
         let target = self.input_lang_target();
@@ -3691,22 +3696,19 @@ impl App {
         self.after(Tick::InputLang, 50);
     }
     pub fn next_input_language(&mut self) {
-        let fg = wins::foreground();
-        let target = self.input_lang_target();
-        let also = (fg != 0 && fg != target && self.is_own_window(fg)).then_some(fg);
-        if let Some(prev) = util::next_input_language(target, also) {
-            let fallback = self.shown.panel.is_none() && !self.is_own_window(target);
-            self.lang_pending = Some((prev, target, fallback));
+        let plan = self.input_lang_plan();
+        if let Some(prev) = util::next_input_language(plan.primary, plan.also, plan.session) {
+            self.refresh_input_lang();
+            self.lang_pending = Some((prev, plan.primary, plan.fallback_key));
             self.lang_recheck = false;
             self.later(Tick::InputLang, 70);
         }
     }
     pub fn set_input_language(&mut self, hkl: isize) {
-        let fg = wins::foreground();
-        let target = self.input_lang_target();
-        let also = (fg != 0 && fg != target && self.is_own_window(fg)).then_some(fg);
-        if let Some(prev) = util::set_input_language(target, also, hkl) {
-            self.lang_pending = Some((prev, target, false));
+        let plan = self.input_lang_plan();
+        if let Some(prev) = util::set_input_language(plan.primary, plan.also, plan.session, hkl) {
+            self.refresh_input_lang();
+            self.lang_pending = Some((prev, plan.primary, false));
             self.lang_recheck = false;
             self.later(Tick::InputLang, 70);
         }

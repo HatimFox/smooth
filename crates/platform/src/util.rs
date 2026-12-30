@@ -333,7 +333,49 @@ pub fn input_languages() -> Vec<InputLang> {
         .collect()
 }
 
-fn post_input_language(target: isize, also: Option<isize>, next: isize) {
+/// Whether Windows is configured to keep a separate input language per app window.
+pub fn per_window_input_language() -> bool {
+    let mut per_window = BOOL(0);
+    unsafe { SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, Some(&mut per_window as *mut _ as _), Default::default()) }.is_ok() && per_window.as_bool()
+}
+
+/// Activates `next` for the current Windows session via Text Services Framework (TSF).
+/// Works even when the previous window is Desktop, UWP, or elevated, without stealing focus.
+fn activate_session_profile(next: isize) -> bool {
+    use windows::Win32::UI::TextServices::*;
+    let langid = next as usize as u16;
+    let hkl = HKL(next as _);
+    let flags = TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE;
+    unsafe {
+        let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER) else {
+            return false;
+        };
+        if let Ok(en) = mgr.EnumProfiles(langid) {
+            let mut matched_ime: Option<TF_INPUTPROCESSORPROFILE> = None;
+            let mut buf = [TF_INPUTPROCESSORPROFILE::default(); 1];
+            let mut fetched = 0u32;
+            while en.Next(&mut buf, &mut fetched).is_ok() && fetched == 1 {
+                let p = buf[0];
+                if (p.dwFlags & TF_IPP_FLAG_ENABLED) == 0 {
+                    continue;
+                }
+                if p.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT && p.hkl == hkl {
+                    return mgr.ActivateProfile(p.dwProfileType, p.langid, &p.clsid, &p.guidProfile, p.hkl, flags).is_ok();
+                }
+                if p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR && p.catid == GUID_TFCAT_TIP_KEYBOARD && matched_ime.is_none() {
+                    matched_ime = Some(p);
+                }
+            }
+            if let Some(p) = matched_ime {
+                return mgr.ActivateProfile(p.dwProfileType, p.langid, &p.clsid, &p.guidProfile, p.hkl, flags).is_ok();
+            }
+        }
+        let zero = GUID::zeroed();
+        mgr.ActivateProfile(TF_PROFILETYPE_KEYBOARDLAYOUT, langid, &zero, &zero, hkl, flags).is_ok()
+    }
+}
+
+fn post_input_language(target: isize, also: Option<isize>, session: bool, next: isize) {
     let post = |h: isize| {
         if h == 0 {
             return;
@@ -345,30 +387,35 @@ fn post_input_language(target: isize, also: Option<isize>, next: isize) {
             let _ = unsafe { PostMessageW(Some(root), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(next)) };
         }
     };
-    post(target);
+    let switched = session && activate_session_profile(next);
+    if !switched || input_hkl(target) != next {
+        post(target);
+    }
     if let Some(other) = also.filter(|&o| o != 0 && o != target) {
         post(other);
     }
 }
 
-/// Ask `target` (and optionally a second window, such as our own open panel) to switch to a specific
-/// keyboard layout `next`. Returns the previous `HKL` if a switch was requested.
-pub fn set_input_language(target: isize, also: Option<isize>, next: isize) -> Option<isize> {
+/// Ask `target` (and optionally a second window, such as the previous app or our own open panel)
+/// to switch to a specific keyboard layout `next`. When `session` is true, also updates the active
+/// Windows session profile via TSF. Returns the previous `HKL` if a switch was requested.
+pub fn set_input_language(target: isize, also: Option<isize>, session: bool, next: isize) -> Option<isize> {
     let current = input_hkl(target);
     if next == 0 || current == next {
         return None;
     }
-    post_input_language(target, also, next);
+    post_input_language(target, also, session, next);
     Some(current)
 }
 
-/// Ask `target` (and optionally a second window, such as our own open panel) to switch to the next
-/// installed keyboard layout. Returns the previous `HKL` when there is another layout to switch to.
-pub fn next_input_language(target: isize, also: Option<isize>) -> Option<isize> {
+/// Ask `target` (and optionally a second window, such as the previous app or our own open panel)
+/// to switch to the next installed keyboard layout. When `session` is true, also updates the
+/// active Windows session profile via TSF. Returns the previous `HKL` when there is another layout.
+pub fn next_input_language(target: isize, also: Option<isize>, session: bool) -> Option<isize> {
     let all = keyboard_layouts();
     let current = input_hkl(target);
     let next = smooth_core::input_lang::next_layout(&all, current)?;
-    post_input_language(target, also, next);
+    post_input_language(target, also, session, next);
     Some(current)
 }
 
