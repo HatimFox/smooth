@@ -714,7 +714,7 @@ pub fn draw_panel(ui: &mut Ui) {
     head.cut_left(10.0);
 
     ui.icon_button(head.cut_right(32.0).center(30.0, 30.0), g::CLOSE, tr("Close"), Act::Close);
-    ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
+    ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Companion)));
     let floating = st.cfg.companion.floating;
     let float_tip = if floating { tr("Dock to bar") } else { tr("Float on screen") };
     let float_act = Act::Set(std::rc::Rc::new(move |c| {
@@ -919,7 +919,7 @@ pub fn body_panel(ui: &mut Ui) {
             let label = tr("Settings");
             let w = (ui.p.measure(label, 12.0, 600) + 24.0).min(b.w - 24.0);
             let bx = if rtl { b.right() - 12.0 - w } else { b.x + 12.0 };
-            ui.button(rect(bx, b.bottom() - 32.0, w, 26.0), None, label, Kind::Normal, Act::Open(What::Settings(Page::Ai)));
+            ui.button(rect(bx, b.bottom() - 32.0, w, 26.0), None, label, Kind::Normal, Act::Open(What::Settings(Page::Companion)));
         } else if m.undoable && st.agent_undo.is_some() {
             let label = tr("Undo");
             let w = (ui.p.measure(label, 12.0, 600) + 24.0).min(b.w - 24.0);

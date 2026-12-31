@@ -33,6 +33,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
+        Page::Companion => (g::MESSAGE, tr("Companion")),
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
@@ -397,13 +398,6 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.emoji_icon",
             "bar.pen_icon",
             "bar.touch_keyboard_icon",
-            "companion.style",
-            "companion.follow_mouse",
-            "companion.stickers",
-            "companion.reactions",
-            "companion.floating",
-            "companion.hide_from_capture",
-            "companion.click_through",
             "status.seconds",
             "status.date",
             "status.two_lines",
@@ -492,25 +486,21 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.downloads",
         ],
         Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
-        Page::Ai => &[
-            "ai.t3",
-            "ai.claude",
-            "ai.codex",
-            "ai.ask_claude",
-            "ai.ask_codex",
-            "ai.orca",
-            "ai.number",
-            "ai.both",
-            "ai.count",
-            "ai.detail",
-            "ai.grouped",
-            "ai.warn",
+        Page::Companion => &[
+            "companion.style",
+            "companion.follow_mouse",
+            "companion.stickers",
+            "companion.reactions",
+            "companion.floating",
+            "companion.hide_from_capture",
+            "companion.click_through",
             "companion.provider",
             "companion.model",
             "companion.endpoint",
             "companion.save_history",
             "companion.system_prompt",
         ],
+        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
         Page::About => &["general.updates"],
@@ -546,6 +536,7 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Search => search(l),
         Page::Alerts => alerts(l),
         Page::Keys => keys(l),
+        Page::Companion => companion(l),
         Page::Ai => ai(l),
         Page::Feeds => feeds(l),
         Page::Privacy => privacy(l),
@@ -839,30 +830,6 @@ fn islands(l: &mut List) {
         }
         if i == Island::Desktops && now.is_some() {
             l.pick(tr("On the desktops island"), "", picks!(cfg.bar.desktops, bar.desktops; tr("Dots") => Desks::Dots, tr("Numbers") => Desks::Numbers));
-        }
-        if i == Island::Companion && now.is_some() {
-            l.pick(
-                tr("Eye style"),
-                "",
-                picks!(cfg.companion.style, companion.style; tr("Accent") => CompanionStyle::Accent, tr("Vector Green") => CompanionStyle::Classic, tr("Cozmo Cyan") => CompanionStyle::Vivid),
-            );
-            l.toggle(tr("Follow pointer"), tr("Looks towards your mouse when idle"), cfg.companion.follow_mouse, |c| c.companion.follow_mouse ^= true);
-            l.toggle(tr("Stickers"), tr("Show expressive vector bubbles for reactions"), cfg.companion.stickers, |c| c.companion.stickers ^= true);
-            l.toggle(tr("Reactions"), tr("React to music, notifications, weather, focus and actions"), cfg.companion.reactions, |c| c.companion.reactions ^= true);
-            l.toggle(tr("Float on screen"), tr("Move the companion and its chat window freely anywhere on screen"), cfg.companion.floating, |c| {
-                c.companion.floating ^= true;
-                if !c.companion.floating {
-                    c.companion.panel_x = None;
-                    c.companion.panel_y = None;
-                    c.companion.click_through = false;
-                }
-            });
-            if cfg.companion.floating {
-                l.toggle(tr("Click-through HUD"), tr("Let mouse clicks pass straight through the floating companion"), cfg.companion.click_through, |c| c.companion.click_through ^= true);
-            }
-            l.toggle(tr("Hide from screen capture"), tr("Keep Smooth hidden from screen sharing, recording and screenshots"), cfg.companion.hide_from_capture, |c| {
-                c.companion.hide_from_capture ^= true
-            });
         }
     }
     // On an upright bar there is only room for the compact form.
@@ -1269,9 +1236,33 @@ fn asked(o: Outcome, who: Who) -> String {
     }
     .into()
 }
-fn ai(l: &mut List) {
+fn companion(l: &mut List) {
     let st = l.ui.st;
     let cfg = &st.cfg;
+    l.section(tr("Appearance"));
+    let on = cfg.bar.zone(Island::Companion).is_some();
+    let sub = l.room(Island::Companion);
+    l.switch(tr("Show this island"), sub, on, Act::Set(Rc::new(move |c| c.bar.put(Island::Companion, (!on).then_some(Zone::Middle)))));
+    l.pick(
+        tr("Eye style"),
+        "",
+        picks!(cfg.companion.style, companion.style; tr("Accent") => CompanionStyle::Accent, tr("Vector Green") => CompanionStyle::Classic, tr("Cozmo Cyan") => CompanionStyle::Vivid),
+    );
+    l.toggle(tr("Follow pointer"), tr("Looks towards your mouse when idle"), cfg.companion.follow_mouse, |c| c.companion.follow_mouse ^= true);
+    l.toggle(tr("Stickers"), tr("Show expressive vector bubbles for reactions"), cfg.companion.stickers, |c| c.companion.stickers ^= true);
+    l.toggle(tr("Reactions"), tr("React to music, notifications, weather, focus and actions"), cfg.companion.reactions, |c| c.companion.reactions ^= true);
+    l.toggle(tr("Float on screen"), tr("Move the companion and its chat window freely anywhere on screen"), cfg.companion.floating, |c| {
+        c.companion.floating ^= true;
+        if !c.companion.floating {
+            c.companion.panel_x = None;
+            c.companion.panel_y = None;
+            c.companion.click_through = false;
+        }
+    });
+    if cfg.companion.floating {
+        l.toggle(tr("Click-through HUD"), tr("Let mouse clicks pass straight through the floating companion"), cfg.companion.click_through, |c| c.companion.click_through ^= true);
+    }
+    l.toggle(tr("Hide from screen capture"), tr("Keep Smooth hidden from screen sharing, recording and screenshots"), cfg.companion.hide_from_capture, |c| c.companion.hide_from_capture ^= true);
     l.section(tr("Companion"));
     l.pick(
         tr("Provider"),
@@ -1293,6 +1284,11 @@ fn ai(l: &mut List) {
     l.field(tr("Personality"), tr("Optional instructions for how the companion replies"), Field::CompanionSystemPrompt, tr("Helpful, concise assistant"));
     l.toggle(tr("Remember chat history"), tr("Keep messages across restarts"), cfg.companion.save_history, |c| c.companion.save_history ^= true);
     l.button(tr("Companion"), &super::companion::brain_summary(&cfg.companion), tr("Open chat"), Act::Open(What::Companion));
+}
+
+fn ai(l: &mut List) {
+    let st = l.ui.st;
+    let cfg = &st.cfg;
     l.section(tr("Where the numbers come from"));
     match st.found.t3 {
         Some(n) => {

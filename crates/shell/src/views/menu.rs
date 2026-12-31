@@ -426,7 +426,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 ),
                 i(if hide_cap { g::CHECK } else { NONE }, tr("Hide from screen capture"), Act::Set(std::rc::Rc::new(move |c| c.companion.hide_from_capture = !hide_cap))),
                 None,
-                i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai))),
+                i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Companion))),
             ]
         }
         Menu::OllamaModel => {

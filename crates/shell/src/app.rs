@@ -3102,7 +3102,7 @@ impl App {
                 ] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
-                if *page == Page::Ai && c.companion.provider == smooth_core::config::CompanionProvider::Ollama {
+                if *page == Page::Companion && c.companion.provider == smooth_core::config::CompanionProvider::Ollama {
                     jobs::ollama_models(&self.link, &c.companion);
                 }
                 self.st.autostart = crate::install::autostart();
@@ -4458,7 +4458,7 @@ impl App {
             AgentPage::SettingsBar => What::Settings(Page::Bar),
             AgentPage::SettingsHome => What::Settings(Page::Home),
             AgentPage::SettingsKeys => What::Settings(Page::Keys),
-            AgentPage::SettingsAi => What::Settings(Page::Ai),
+            AgentPage::SettingsAi => What::Settings(Page::Companion),
             AgentPage::Quick => What::Quick(Quick::Main),
             AgentPage::Home => What::Home,
             AgentPage::Desktops => What::Desktops,
