@@ -413,7 +413,7 @@ impl Default for CompanionCfg {
             system_prompt: String::new(),
             save_history: true,
             floating: false,
-            hide_from_capture: true,
+            hide_from_capture: false,
             click_through: false,
             float_x: -1.0,
             float_y: -1.0,
@@ -1880,7 +1880,7 @@ mod tests {
         c.bar.backing = Backing::Dock;
         c.companion.floating = true;
         c.companion.click_through = true;
-        c.companion.hide_from_capture = false;
+        c.companion.hide_from_capture = true;
         c.companion.float_x = 320.0;
         c.companion.panel_x = Some(280.0);
         c.bar.put(Island::Phone, Some(Zone::Middle));
