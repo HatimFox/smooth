@@ -561,9 +561,17 @@ fn main(ui: &mut Ui, mut a: Rect) {
         a.cut_top(8.0);
     }
     let mut foot = a.cut_top(36.0);
-    ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
-    ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
-    ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
+    let settings = foot.cut_right(36.0);
+    if let Some(l) = st.keyboard.layout() {
+        let code = st.keyboard.sign.unwrap_or(&l.short);
+        let w = (ui.p.measure(code, 13.0, 600) + 20.0).max(40.0);
+        let detail = if l.name.is_empty() { code.to_string() } else { l.name.clone() };
+        let b = ui.button(foot.cut_left(w).center(w, 30.0), None, code, Kind::Normal, Act::Open(What::Menu(Menu::Keyboard)));
+        b.label = tr("Keyboard language").into();
+        b.detail = detail.clone();
+        b.tip = Some(detail);
+        foot.cut_left(8.0);
+    }
     if let Some(b) = &st.battery {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, battery_color(b, &c, c.text));
         foot.cut_left(6.0);
@@ -581,6 +589,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
         // Next to the battery there is often only room for the name.
         ui.text(if ui.p.measure(&whole, 12.5, 400) <= foot.w { &whole } else { &name }, foot, 12.5, 400, c.dim);
     }
+    ui.icon_button(settings, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
 }
 
 /// A click opens it, the button lets go of it.

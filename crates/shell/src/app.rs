@@ -1446,8 +1446,8 @@ impl App {
             return;
         }
         if seen {
-            // Our menu has the keyboard only for a moment, and is about the window behind it.
-            let window = if self.shown.menu.is_some() && self.before != 0 { self.before } else { wins::foreground() };
+            // Our menu or non-typing panel has the keyboard only for a moment, and is about the window behind it.
+            let window = if (self.shown.menu.is_some() || (self.shown.panel.is_some() && self.st.field.is_none())) && self.before != 0 { self.before } else { wins::foreground() };
             self.ask_keyboard(keyboard::Ask::Look(window));
         }
     }
