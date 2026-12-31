@@ -217,6 +217,8 @@ pub enum Drawn {
     Squares,
     /// Virtual desktops button; `Some(n)` shows the active desktop number badge when multiple desktops exist.
     Desktops(Option<u8>),
+    /// A sign of the icon font on the apps island, such as the Recycle Bin; `true` when it wants attention.
+    Glyph(char, f32, bool),
 }
 impl Drawn {
     /// Whether it is the sign of Start, which turns while that is open.
@@ -232,6 +234,7 @@ impl PartialEq for Drawn {
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) | (Drawn::Squares, Drawn::Squares) => true,
             (Drawn::Desktops(a), Drawn::Desktops(b)) => a == b,
+            (Drawn::Glyph(a, x, w), Drawn::Glyph(b, y, v)) => a == b && x == y && w == v,
             _ => false,
         }
     }
@@ -631,6 +634,7 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
                 p.fill(q, round, colour);
             }
         }
+        Drawn::Glyph(glyph, size, warn) => p.icon(*glyph, r, r.h * size, if *warn { c.warn } else { c.dim }),
         Drawn::Desktops(num) => {
             p.icon(g::TASK_VIEW, r, r.h * 0.72, if num.is_some() { c.text } else { c.dim });
             if let Some(n) = num {

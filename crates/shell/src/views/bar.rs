@@ -23,6 +23,9 @@ pub const SLOT: f32 = 42.0;
 /// The sprite of the mark, among those of the apps, and the picture for it among the chosen ones.
 pub const START: &str = "start:";
 const DESKTOPS: &str = "desktops:";
+/// The keys of the signs that grow with the apps under the pointer.
+const MORE: &str = "more:";
+const BIN_ICON: &str = "bin:";
 pub const BIN: &str = "shell:RecycleBinFolder";
 /// The picture of a screenshot in the pill.
 const SHOT_H: f32 = 34.0;
@@ -1221,13 +1224,15 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     if n < tasks.len() {
         f.add(SLOT, |ui, r| {
             let alert = tasks[n..].iter().any(|t| st.alert(t));
-            ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
+            let a = cell(r, edge, 36.0, 32.0);
+            ui.out.sprites.push(Sprite { key: MORE.into(), r: a.center(icon, icon), draw: Drawn::Glyph(g::MORE, 16.0 / 24.0, alert), badge: None, magnify: true });
             ui.spot(cell(r, edge, 36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
     }
     if st.cfg.bar.recycle_bin {
         f.add(SLOT, |ui, r| {
-            ui.p.icon(g::DELETE, r, 18.0, c.dim);
+            let a = cell(r, edge, 36.0, 32.0);
+            ui.out.sprites.push(Sprite { key: BIN_ICON.into(), r: a.center(icon, icon), draw: Drawn::Glyph(g::DELETE, 18.0 / 24.0, false), badge: None, magnify: true });
             let s = ui.spot(cell(r, edge, 38.0, 34.0), tr("Recycle Bin"), 11.0, Act::Url(BIN.into()));
             s.alt = Act::Open(What::Menu(Menu::RecycleBin));
             s.tip = st.cfg.bar.labels.then(|| tr("Recycle Bin").into());
