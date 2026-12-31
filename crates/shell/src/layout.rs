@@ -53,8 +53,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     if (st.pill_away(ctx.monitor) && grown.is_none_or(|g| g.0 != Island::Pill)) || tells_beside(st, ctx.monitor) {
         items.retain(|i| i.kind != Island::Pill);
     }
-    // The apps take what the others leave (Start + Virtual desktops, plus Recycle Bin when enabled).
-    let always = if bar.recycle_bin { 3.0 } else { 2.0 } * bar::SLOT;
+    // The apps take what the others leave (Start, plus Virtual desktops and Recycle Bin when enabled).
+    let always = (1.0 + bar.desktops_button as u8 as f32 + bar.recycle_bin as u8 as f32) * bar::SLOT;
     let owner = grown.map(|(i, _)| i);
     let (n, titles) = (st.tasks_on(ctx.monitor).len(), bar::titles(st, *ctx).1);
     loop {

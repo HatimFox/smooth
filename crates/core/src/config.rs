@@ -593,6 +593,8 @@ pub struct Bar {
     pub hop: bool,
     /// Icons that are full squares, such as those of many games, get round corners.
     pub round_icons: bool,
+    /// Next to Start, to switch virtual desktops.
+    pub desktops_button: bool,
     /// Behind the apps.
     pub recycle_bin: bool,
     pub middle_click_closes: bool,
@@ -1243,6 +1245,7 @@ impl Default for Bar {
             growth: 1.4,
             hop: true,
             round_icons: false,
+            desktops_button: true,
             recycle_bin: false,
             middle_click_closes: false,
             several: Several::Next,

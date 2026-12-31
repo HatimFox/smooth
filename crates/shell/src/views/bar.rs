@@ -1125,24 +1125,26 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             s.pic = Some(START.into());
         });
     }
-    f.add(SLOT, |ui, r| {
-        let a = cell(r, edge, 36.0, 32.0);
-        let count = st.desks.all.len();
-        let active = st.desks.shown.min(count.saturating_sub(1));
-        let num = (count > 1).then_some((active + 1).min(99) as u8);
-        let tip = st.desks.all.get(active).filter(|d| !d.name.is_empty()).map(|d| d.name.clone()).unwrap_or_else(|| {
-            if count > 1 {
-                tr("Desktop {}").replace("{}", &(active + 1).to_string())
-            } else {
-                tr("Virtual desktops").into()
-            }
+    if st.cfg.bar.desktops_button {
+        f.add(SLOT, |ui, r| {
+            let a = cell(r, edge, 36.0, 32.0);
+            let count = st.desks.all.len();
+            let active = st.desks.shown.min(count.saturating_sub(1));
+            let num = (count > 1).then_some((active + 1).min(99) as u8);
+            let tip = st.desks.all.get(active).filter(|d| !d.name.is_empty()).map(|d| d.name.clone()).unwrap_or_else(|| {
+                if count > 1 {
+                    tr("Desktop {}").replace("{}", &(active + 1).to_string())
+                } else {
+                    tr("Virtual desktops").into()
+                }
+            });
+            ui.out.sprites.push(Sprite { key: DESKTOPS.into(), r: a.center(icon, icon), draw: Drawn::Desktops(num), badge: None, magnify: true });
+            let s = ui.spot(a, tr("Virtual desktops"), 11.0, Act::Toggle(What::Desktops));
+            s.alt = Act::TaskView;
+            s.tip = Some(tip);
+            s.pic = Some(DESKTOPS.into());
         });
-        ui.out.sprites.push(Sprite { key: DESKTOPS.into(), r: a.center(icon, icon), draw: Drawn::Desktops(num), badge: None, magnify: true });
-        let s = ui.spot(a, tr("Virtual desktops"), 11.0, Act::Toggle(What::Desktops));
-        s.alt = Act::TaskView;
-        s.tip = Some(tip);
-        s.pic = Some(DESKTOPS.into());
-    });
+    }
     let n = tasks.len().min(ctx.apps);
     for (i, t) in tasks[..n].iter().enumerate() {
         let title = if t.windows.is_empty() { 0.0 } else { title };
