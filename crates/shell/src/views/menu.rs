@@ -394,12 +394,10 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v
         }
         Menu::Companion => {
-            use smooth_core::config::CompanionStyle;
             let cfg = &st.cfg.companion;
             let float = cfg.floating;
             let pass = cfg.click_through;
             let hide_cap = cfg.hide_from_capture;
-            let style = cfg.style;
             vec![
                 i(g::MESSAGE, tr("Open chat"), Act::Toggle(What::Companion)),
                 i(g::BOLT, tr("Say hi"), Act::CompanionPet),
@@ -427,10 +425,6 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                     })),
                 ),
                 i(if hide_cap { g::CHECK } else { NONE }, tr("Hide from screen capture"), Act::Set(std::rc::Rc::new(move |c| c.companion.hide_from_capture = !hide_cap))),
-                None,
-                i(if style == CompanionStyle::Accent { g::CHECK } else { NONE }, tr("Accent"), Act::Set(std::rc::Rc::new(|c| c.companion.style = CompanionStyle::Accent))),
-                i(if style == CompanionStyle::Classic { g::CHECK } else { NONE }, tr("Vector Green"), Act::Set(std::rc::Rc::new(|c| c.companion.style = CompanionStyle::Classic))),
-                i(if style == CompanionStyle::Vivid { g::CHECK } else { NONE }, tr("Cozmo Cyan"), Act::Set(std::rc::Rc::new(|c| c.companion.style = CompanionStyle::Vivid))),
                 None,
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai))),
             ]
