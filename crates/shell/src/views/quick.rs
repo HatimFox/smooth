@@ -477,8 +477,8 @@ fn small_tiles(ui: &mut Ui, mut a: Rect) {
 }
 
 /// What a slider is set to, at its end. The filled part may reach into the text, which changes its colour there.
-fn level(ui: &mut Ui, r: Rect, v: f32, text: &str) {
-    if !ui.st.cfg.quick.percent {
+fn level(ui: &mut Ui, r: Rect, v: f32, text: &str, show: bool) {
+    if !show && !ui.st.cfg.quick.percent {
         return;
     }
     let (mut rest, c) = (r, ui.c);
@@ -492,6 +492,7 @@ fn level(ui: &mut Ui, r: Rect, v: f32, text: &str) {
 
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
+    let now = std::time::Instant::now();
     let all = tiles(st, true);
     let mut area = a.cut_top(tiles_height(all.len(), WIDE));
     for row in all.chunks(WIDE.0) {
@@ -512,7 +513,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
             toggle.tip = Some(label.into());
         }
         ui.slider(bright, lvl, Some(g::SUN), tr("Brightness"), Slide::Brightness(target));
-        level(ui, bright, lvl, &percent(lvl));
+        level(ui, bright, lvl, &percent(lvl), st.brightness_hint.is_some_and(|t| t > now));
         a.cut_top(10.0);
     }
     let mut volume = a.cut_top(38.0);
@@ -520,7 +521,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
     volume.cut_right(6.0);
     let loud = if st.sound.muted { 0.0 } else { st.sound.volume };
     ui.slider(volume, loud, Some(volume_glyph(st)), tr("Volume"), Slide::Volume).alt = Act::Open(What::Quick(Quick::Sound));
-    level(ui, volume, loud, &if st.sound.muted { tr("Muted").to_string() } else { percent(loud) });
+    level(ui, volume, loud, &if st.sound.muted { tr("Muted").to_string() } else { percent(loud) }, st.volume_hint.is_some_and(|t| t > now));
     a.cut_top(10.0);
 
     let label = tr("Volume mixer");

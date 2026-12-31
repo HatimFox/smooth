@@ -739,6 +739,10 @@ pub struct State {
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
+    /// Live percentage hint shown inside the Quick Settings volume slider while adjusting.
+    pub volume_hint: Option<Instant>,
+    /// Live percentage hint shown inside the Quick Settings brightness slider while adjusting.
+    pub brightness_hint: Option<Instant>,
     /// The app whose volume the pill shows, and how loud it is, if it is not that of everything.
     pub louder: Option<(String, f32)>,
     /// A new song, or one that was stopped or went on, is shown until then.
@@ -967,6 +971,8 @@ impl State {
             code: None,
             shot: None,
             volume_until: None,
+            volume_hint: None,
+            brightness_hint: None,
             louder: None,
             song_until: None,
             told_until: None,

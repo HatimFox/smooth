@@ -372,12 +372,33 @@ pub fn sky_glyph(s: Sky, day: bool) -> &'static str {
         Sky::Clear if day => "☀️",
         Sky::Clear => "🌙",
         Sky::Partly if day => "⛅",
-        Sky::Partly | Sky::Cloudy => "☁️",
-        Sky::Fog => "🌫️",
+        Sky::Partly | Sky::Cloudy | Sky::Fog => "☁️",
         Sky::Rain => "🌧️",
         Sky::Snow => "🌨️",
         Sky::Storm => "⛈️",
     }
+}
+
+/// Draws a weather icon. Windows' `🌫️` emoji renders as a solid white square at small sizes,
+/// so fog is drawn as a cloud with soft mist bars underneath.
+pub fn draw_sky(ui: &mut Ui, s: Sky, day: bool, r: Rect, size: f32, align: Align) {
+    if s != Sky::Fog {
+        ui.p.text(sky_glyph(s, day), r, Ui::style(size, 400, ui.c.text, align));
+        return;
+    }
+    let w = (size * 1.15).min(r.w);
+    let x = match align {
+        Align::Left => r.x,
+        Align::Center => r.cx() - w * 0.5,
+        Align::Right => r.right() - w,
+    };
+    let cy = r.cy();
+    ui.p.text("☁️", rect(x, cy - size * 0.70, w, size * 0.96), Ui::style(size * 0.82, 400, ui.c.text, Align::Center));
+    let bar_h = (size * 0.105).max(1.5);
+    let rad = bar_h * 0.5;
+    let mist = if ui.c.dark { smooth_core::color::rgb(0xcbd5e1).alpha(0.78) } else { smooth_core::color::rgb(0x8896ab).alpha(0.76) };
+    ui.p.fill(rect(x + w * 0.08, cy + size * 0.16, w * 0.82, bar_h), rad, mist);
+    ui.p.fill(rect(x + w * 0.20, cy + size * 0.34, w * 0.64, bar_h), rad, mist.alpha(if ui.c.dark { 0.56 } else { 0.54 }));
 }
 fn in_units(st: &State, t: f32) -> (i32, &'static str) {
     let (t, unit) = if st.cfg.weather.units == smooth_core::config::Units::Fahrenheit { (t * 1.8 + 32.0, "°F") } else { (t, "°C") };
@@ -658,7 +679,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             };
             if let Some(w) = st.weather.as_ref().filter(|_| st.cfg.status.shows(Symbol::Weather)) {
                 chunk(f, tr("Weather"), degrees(st, w.temp), None, Act::Toggle(What::Weather), &mut |f| {
-                    f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+                    let g = sky_glyph(w.sky, w.day);
+                    let gw = f.wide(g, 14.0, 400).max(18.0);
+                    f.add(gw, |ui, r| draw_sky(ui, w.sky, w.day, r, 14.0, Align::Center));
                     f.step(5.0);
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
@@ -1294,7 +1317,8 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             (AtRest::Dot, _) => f.add(PILL_H, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent)),
             (AtRest::Weather, Some(w)) => {
                 f.gap(16.0);
-                f.text(sky_glyph(w.sky, w.day), 16.0, 400, c.text);
+                let gw = f.wide(sky_glyph(w.sky, w.day), 16.0, 400).max(20.0);
+                f.add(gw, |ui, r| draw_sky(ui, w.sky, w.day, r, 16.0, Align::Center));
                 f.gap(8.0);
                 f.text(&degrees(st, w.temp), 13.5, 600, c.text);
                 f.gap(8.0);
@@ -1572,7 +1596,7 @@ fn brief(f: &mut Flow, st: &State, what: Pill) {
         Pill::Idle => match (st.cfg.pill.at_rest, &st.weather) {
             (AtRest::Weather, Some(w)) => {
                 f.gap(8.0);
-                f.text(sky_glyph(w.sky, w.day), 16.0, 400, c.text);
+                f.add(22.0, |ui, r| draw_sky(ui, w.sky, w.day, r, 16.0, Align::Center));
                 f.gap(1.0);
                 f.text(&degrees(st, w.temp), 13.5, 600, c.text);
                 f.gap(9.0);
@@ -1987,5 +2011,11 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+    #[test]
+    fn fog_avoids_windows_white_square_emoji() {
+        use smooth_core::feeds::Sky;
+        assert_ne!(super::sky_glyph(Sky::Fog, true), "🌫️");
+        assert_ne!(super::sky_glyph(Sky::Fog, false), "🌫️");
     }
 }

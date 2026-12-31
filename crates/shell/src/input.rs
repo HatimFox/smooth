@@ -1025,6 +1025,7 @@ impl App {
                     let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 }
                 (self.st.sound.volume, self.st.sound.muted) = (v, false);
+                self.st.volume_hint = Some(Instant::now() + Duration::from_millis(1200));
                 let _ = self.to.audio.send(audio::Cmd::Volume(v));
                 self.dirty |= topic::SOUND;
             }
@@ -1039,6 +1040,7 @@ impl App {
                 for x in &mut self.st.screens {
                     x.level = v;
                 }
+                self.st.brightness_hint = Some(Instant::now() + Duration::from_millis(1200));
                 let _ = self.to.light.send(smooth_platform::power::Cmd::SetAll(v));
                 self.dirty |= topic::SOUND | topic::POWER;
             }
@@ -1047,6 +1049,7 @@ impl App {
                     x.level = v;
                     let _ = self.to.light.send(smooth_platform::power::Cmd::Set(x.monitor, v));
                 }
+                self.st.brightness_hint = Some(Instant::now() + Duration::from_millis(1200));
                 self.dirty |= topic::SOUND | topic::POWER;
             }
             Slide::Seek => {

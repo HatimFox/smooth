@@ -150,6 +150,8 @@ pub enum Tick {
     CompanionReset,
     /// Long-press timer on the companion island to pick it up for dragging.
     CompanionHold,
+    /// Hide the transient percentage hint inside Quick Settings sliders after adjusting stops.
+    SliderHint,
 }
 
 struct TrayMenu {
@@ -897,6 +899,10 @@ impl App {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
         }
+        if let Some(t) = [self.st.volume_hint, self.st.brightness_hint].into_iter().flatten().filter(|t| *t > now).min() {
+            self.cancel(Tick::SliderHint);
+            self.at(Tick::SliderHint, t);
+        }
         // Also during a game: a screen that it covers shows no wave, and the others are still looked at. While the keys of
         // the music are there, the wave is only away for a moment.
         let wave = self.st.keys.is_some() || self.screens.iter().any(|s| s.has_wave());
@@ -1205,6 +1211,16 @@ impl App {
             Tick::CompanionPulse => self.companion_pulse(),
             Tick::CompanionReset => self.companion_reset(),
             Tick::CompanionHold => self.companion_hold(),
+            Tick::SliderHint => {
+                let now = Instant::now();
+                if self.st.volume_hint.is_some_and(|t| t <= now) {
+                    self.st.volume_hint = None;
+                }
+                if self.st.brightness_hint.is_some_and(|t| t <= now) {
+                    self.st.brightness_hint = None;
+                }
+                self.dirty |= topic::SOUND | topic::POWER;
+            }
         }
     }
 
@@ -2910,6 +2926,8 @@ impl App {
         self.watch(Some(w));
         self.st.mixer = false;
         self.st.brightness_expanded = false;
+        self.st.volume_hint = None;
+        self.st.brightness_hint = None;
         if self.st.reads.is_none() && matches!(w, What::Clips | What::Shot | What::Home) {
             jobs::reads(&self.link);
         }

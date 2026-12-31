@@ -187,9 +187,25 @@ pub fn draw(ui: &mut Ui) {
             list.cut_bottom(6.0);
         }
         let rows = rows(st, on);
-        if on == Tab::Notes && rows > 0 {
-            ui.button(list.cut_bottom(28.0).center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
-            list.cut_bottom(6.0);
+        if rows > 0 {
+            match on {
+                Tab::Stash => {
+                    let bar = list.cut_bottom(30.0);
+                    list.cut_bottom(4.0);
+                    if let [more, clear] = bar.columns(2, 8.0)[..] {
+                        ui.button(more, None, tr("Show everything"), Kind::Normal, Act::Open(What::Clips));
+                        ui.button(clear, Some(g::DELETE), tr("Clear everything"), Kind::Normal, Act::StashClear);
+                    }
+                }
+                Tab::Notes => {
+                    let bar = list.cut_bottom(30.0);
+                    list.cut_bottom(4.0);
+                    let label = tr("Clear everything");
+                    let w = (ui.p.measure(label, 13.0, 600) + 48.0).min(bar.w);
+                    ui.button(bar.center(w, 30.0), Some(g::DELETE), label, Kind::Normal, Act::NotesClear);
+                }
+                _ => {}
+            }
         }
         if rows == 0 {
             match on {
@@ -204,8 +220,7 @@ pub fn draw(ui: &mut Ui) {
                 Tab::Lyrics => no_words(ui, list),
             }
         } else {
-            let extra = if on == Tab::Stash { 34.0 } else { 0.0 };
-            ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
+            ui.out.body = Some((list, rows as f32 * row_height(on)));
         }
     }
     if st.cfg.home.calendar {
@@ -500,9 +515,6 @@ pub fn body(ui: &mut Ui) {
                     ui.text(&sub, rect(r.x, r.y + 24.0, r.w, 16.0), 11.5, 400, c.dim);
                 }
             }
-            let [more, clear] = a.center(a.w.min(340.0), 28.0).columns(2, 8.0)[..] else { return };
-            ui.button(more, None, tr("Show everything"), Kind::Quiet, Act::Open(What::Clips));
-            ui.button(clear, None, tr("Clear everything"), Kind::Quiet, Act::StashClear);
         }
         Tab::Todo => {
             for (i, t) in st.todos.iter().enumerate() {
