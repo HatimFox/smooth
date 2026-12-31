@@ -85,9 +85,10 @@ pub enum Grab {
 #[derive(Debug, PartialEq)]
 enum Reach {
     Window(isize),
-    /// First something has to be chosen there: one of the windows of an app, or an app that had no room on the bar.
+    /// First something has to be chosen there: one of the windows of an app, an app that had no room on the bar, or a virtual desktop.
     Panel(What),
     Desktop,
+    SwitchDesktop(usize),
 }
 fn reach(st: &State, monitor: isize, slot: Slot, act: &Act) -> Option<Reach> {
     match (slot, act) {
@@ -96,8 +97,9 @@ fn reach(st: &State, monitor: isize, slot: Slot, act: &Act) -> Option<Reach> {
             [w] => Some(Reach::Window(w.hwnd)),
             _ => Some(Reach::Panel(What::Windows(id.clone()))),
         },
-        (Slot::Bar(_), Act::Toggle(w @ What::Widget(Island::Apps))) => Some(Reach::Panel(w.clone())),
+        (Slot::Bar(_), Act::Toggle(w @ (What::Widget(Island::Apps) | What::Desktops))) => Some(Reach::Panel(w.clone())),
         (Slot::Bar(_), Act::ShowDesktop) => Some(Reach::Desktop),
+        (Slot::Pop | Slot::Bar(Island::Desktops), Act::Desktop(idx)) if *idx != st.desks.shown => Some(Reach::SwitchDesktop(*idx)),
         (Slot::Pop, Act::Window(w)) | (Slot::Bar(_) | Slot::Pop, Act::One(_, w)) => Some(Reach::Window(*w)),
         _ => None,
     }
@@ -626,6 +628,11 @@ impl App {
                 Some(Reach::Desktop) => {
                     if !self.run.hands_off && self.st.wins.iter().any(|w| !w.minimized) && wins::behind_desktop().is_empty() {
                         self.show_desktop();
+                    }
+                }
+                Some(Reach::SwitchDesktop(idx)) => {
+                    if idx != self.st.desks.shown {
+                        self.next_desk(idx as isize - self.st.desks.shown as isize);
                     }
                 }
                 Some(Reach::Window(w)) => {
@@ -2759,6 +2766,10 @@ mod tests {
         assert_eq!(reach(&st, 1, bar, &Act::Toggle(more.clone())), Some(Reach::Panel(more)));
         assert_eq!(reach(&st, 1, Slot::Pop, &app), Some(Reach::Window(1)));
         assert_eq!(reach(&st, 1, Slot::Bar(Island::Status), &Act::ShowDesktop), Some(Reach::Desktop));
+        assert_eq!(reach(&st, 1, bar, &Act::Toggle(What::Desktops)), Some(Reach::Panel(What::Desktops)));
+        assert_eq!(reach(&st, 1, Slot::Pop, &Act::Desktop(0)), None, "already on desktop 0");
+        assert_eq!(reach(&st, 1, Slot::Pop, &Act::Desktop(1)), Some(Reach::SwitchDesktop(1)));
+        assert_eq!(reach(&st, 1, Slot::Bar(Island::Desktops), &Act::Desktop(2)), Some(Reach::SwitchDesktop(2)));
     }
 
     #[test]
