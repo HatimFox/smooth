@@ -74,6 +74,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
+        What::Desktops => tr("Virtual desktops").into(),
         What::Companion | What::Sticker(_) => tr("Companion").into(),
         What::Windows(id) => st.app_name(id),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
@@ -127,6 +128,7 @@ pub fn topics(w: &What) -> u32 {
         What::Switcher => VIEW | ICONS | EDIT,
         What::Quick(_) => SOUND | NET | POWER | PRIVACY | TRAY | ICONS | VIEW | EDIT | TIMER | KEYBOARD,
         What::Weather => WEATHER | VIEW,
+        What::Desktops => APPS | ICONS | WALL | VIEW,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
         What::Carried(_) => APPS | ICONS,
         What::Menu(Menu::Keyboard) => VIEW | KEYBOARD,
@@ -203,6 +205,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         What::Companion => ("companion".into(), String::new()),
         What::Sticker(s) => (format!("sticker:{s:?}"), String::new()),
+        What::Desktops => (format!("desktops:{}", st.desks.all.len().max(1)), String::new()),
         What::Tip(_) => ("tip".into(), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
@@ -226,7 +229,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Companion => companion::panel_size(ctx),
         What::Sticker(s) => companion::sticker_size(st, sh, *s),
-        What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
+        What::Widget(_) | What::Weather | What::Windows(_) | What::Desktops => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Note => note::size(st, sh),
@@ -250,10 +253,11 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
     let round = match what {
         What::Island(_) => (w.min(h) / 2.0).min(24.0),
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
-        What::Carried(_) => 15.0,
+        What::Carried(_) | What::Windows(_) => 15.0,
+        What::Desktops => 16.0,
         What::Tip(_) => 11.0,
         What::Sticker(_) => (h / 2.0).min(14.0),
-        What::Companion | What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
+        What::Companion | What::Widget(_) | What::Weather | What::Calendar | What::Note => 24.0,
         _ => 28.0,
     };
     round * st.cfg.look.corners / 100.0
@@ -275,7 +279,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::draw(ui, *q),
         What::Companion => companion::draw_panel(ui),
         What::Sticker(s) => companion::draw_sticker(ui, *s),
-        What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
+        What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) | What::Desktops => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
         What::Note => note::draw(ui),
         What::Tip(t) => {

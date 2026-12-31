@@ -58,6 +58,7 @@ fn companion_action_kind(a: &Act) -> Option<smooth_core::companion::ActionKind> 
         | Act::EndProgram(_)
         | Act::CloseWindow(_)
         | Act::CloseDesktop
+        | Act::DesktopClose(_)
         | Act::NotesClear
         | Act::StashClear
         | Act::StashDelete(_)
@@ -215,7 +216,7 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (floats(&self.st, &w) || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    let from = (floats(&self.st, &w) || matches!(w, What::Widget(smooth_core::config::Island::Apps) | What::Desktops)).then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
@@ -427,10 +428,15 @@ impl App {
                 self.dirty |= topic::POWER | topic::VIEW;
             }
             Act::ShowDesktop => self.show_desktop(),
+            Act::Desktop(n) if n == self.st.desks.shown && self.panel() == Some(&What::Desktops) => self.close(true),
             Act::Desktop(n) if n == self.st.desks.shown => self.at_desks(desks::task_view),
             Act::Desktop(n) => self.next_desk(n as isize - self.st.desks.shown as isize),
             Act::NewDesktop => self.at_desks(desks::add),
             Act::CloseDesktop => self.at_desks(desks::close),
+            Act::DesktopClose(idx) => {
+                let cur = self.st.desks.shown;
+                self.at_desks(|| desks::close_at(cur, idx));
+            }
             Act::TaskView => self.at_desks(desks::task_view),
             Act::EmptyRecycleBin => {
                 self.expect();

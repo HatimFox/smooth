@@ -17,11 +17,24 @@ const TOP: usize = 6;
 const TRANSPORT: f32 = 44.0;
 /// One window among those of an app.
 pub const PREVIEW: (f32, f32) = (230.0, 170.0);
+const DESKTOP_CARD: (f32, f32) = (184.0, 140.0);
+const DESKTOP_GAP: f32 = 16.0;
+const DESKTOP_RADIUS: f32 = 16.0;
+const DESKTOP_PINCH: f32 = 13.0;
+
+pub fn desktop_gooey(st: &State, area: Rect, scale: f32) -> Option<smooth_compose::glass::Gooey> {
+    let total = st.desks.all.len().max(1) + 1;
+    if !(2..=5).contains(&total) {
+        return None;
+    }
+    let card_w = ((area.w - (total - 1) as f32 * DESKTOP_GAP) / total as f32).min(DESKTOP_CARD.0);
+    Some(smooth_compose::glass::Gooey { count: total, card_w: card_w * scale, card_h: area.h * scale, gap: DESKTOP_GAP * scale, radius: DESKTOP_RADIUS * scale, pinch: DESKTOP_PINCH * scale })
+}
 
 /// How many windows of an app stand next to each other: not so many that they cover the icon at an upright bar.
 fn abreast(st: &State, ctx: Ctx) -> usize {
     if st.cfg.bar.edge.upright() {
-        (((ctx.w - crate::layout::strip(st) - 36.0) / 236.0) as usize).clamp(1, 4)
+        (((ctx.w - crate::layout::strip(st) - 16.0) / (PREVIEW.0 + 6.0)) as usize).clamp(1, 4)
     } else {
         4
     }
@@ -31,11 +44,21 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
         What::Weather => (400.0, WEATHER + forecast(st, max) as f32 * FORECAST),
+        What::Desktops => {
+            let total = st.desks.all.len().max(1) + 1;
+            let cols = total.min(5) as f32;
+            let rows = total.div_ceil(5) as f32;
+            let w = (cols * DESKTOP_CARD.0 + (cols - 1.0) * DESKTOP_GAP).min(ctx.w - 24.0);
+            let h = (rows * DESKTOP_CARD.1 + (rows - 1.0) * DESKTOP_GAP).min(max);
+            (w, h)
+        }
         What::Windows(id) => {
             let n = st.windows_on(id, ctx.monitor).len().max(1);
             let most = abreast(st, ctx);
+            let cols = n.min(most) as f32;
+            let rows = n.div_ceil(most) as f32;
             let keys = if preview_player(st, id).is_some() { TRANSPORT } else { 0.0 };
-            (n.min(most) as f32 * 236.0 + 20.0, (n.div_ceil(most) as f32 * 176.0 + 20.0 + keys).min(max))
+            (cols * PREVIEW.0 + (cols - 1.0) * 6.0, (rows * PREVIEW.1 + (rows - 1.0) * 6.0 + keys).min(max))
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
@@ -79,6 +102,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
     let mut a = ui.p.area().inset(PAD, PAD);
     let i = match w {
         What::Weather => return weather(ui, a),
+        What::Desktops => return desktops(ui),
         What::Windows(id) => return app_windows(ui, id),
         What::Carried(h) => {
             if let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) {
@@ -693,6 +717,76 @@ fn preview_player<'a>(st: &'a State, id: &str) -> Option<&'a Player> {
     (matches.next().is_none() && (p.can_prev || p.can_play_pause || p.can_next)).then_some(p)
 }
 
+/// Virtual desktops strip with per-desktop wallpapers, active app icons, close button, and "+ New desktop" card.
+fn desktops(ui: &mut Ui) {
+    let (st, c) = (ui.st, ui.c);
+    let fallback = [smooth_platform::desks::Desk::default()];
+    let list = if st.desks.all.is_empty() { &fallback[..] } else { &st.desks.all[..] };
+    let shown = st.desks.shown.min(list.len().saturating_sub(1));
+    let total = list.len() + 1;
+    let cols = total.min(5);
+    let rows = total.div_ceil(5).max(1);
+    let area = ui.p.area();
+    let card_w = ((area.w - (cols - 1) as f32 * DESKTOP_GAP) / cols as f32).min(DESKTOP_CARD.0);
+    let card_h = ((area.h - (rows - 1) as f32 * DESKTOP_GAP) / rows as f32).min(DESKTOP_CARD.1);
+    let slot_rect = |i: usize| rect((i % cols) as f32 * (card_w + DESKTOP_GAP), (i / cols) as f32 * (card_h + DESKTOP_GAP), card_w, card_h);
+    let fallback_wall = st.desktops.get(&ui.ctx.monitor).or_else(|| st.desktops.values().next());
+
+    for (idx, d) in list.iter().enumerate() {
+        let active = idx == shown;
+        let r = slot_rect(idx);
+        let title = if d.name.is_empty() { tr("Desktop {}").replace("{}", &(idx + 1).to_string()) } else { d.name.clone() };
+        if active {
+            ui.chosen(r, DESKTOP_RADIUS, 0.18);
+        }
+        ui.spot(r, &title, DESKTOP_RADIUS, Act::Desktop(idx)).role = Role::Radio(active);
+
+        let mut h = rect(r.x + 10.0, r.y + 4.0, r.w - 14.0, 24.0);
+        if list.len() > 1 {
+            let x = h.cut_right(24.0);
+            ui.icon_button(x.center(22.0, 22.0), g::CLOSE, &format!("{} {title}", tr("Close")), Act::DesktopClose(idx));
+        }
+        ui.text(&title, h, 12.0, if active { 600 } else { 500 }, if active { c.text } else { c.dim });
+
+        let shot = rect(r.x + 8.0, r.y + 30.0, r.w - 16.0, r.h - 42.0);
+        if shot.h > 4.0 {
+            let custom = (!d.wallpaper.is_empty()).then(|| st.icon(&format!("wall:{}", d.wallpaper))).flatten();
+            if let Some(bg) = custom.as_ref().or(fallback_wall) {
+                ui.p.image(bg, shot, 9.0, if active { 1.0 } else { 0.72 });
+            } else {
+                ui.plate(shot, 9.0, c.well);
+            }
+            if active {
+                let open: Vec<&str> = st.tasks.iter().filter(|t| !t.windows.is_empty()).map(|t| t.id.as_str()).take(4).collect();
+                if !open.is_empty() {
+                    ui.p.fill(shot, 9.0, smooth_core::color::Color::BLACK.alpha(0.22));
+                    let icon = 22.0;
+                    let gap = 8.0;
+                    let row_w = open.len() as f32 * icon + (open.len() - 1) as f32 * gap;
+                    let mut row = shot.center(row_w, icon);
+                    for id in open {
+                        let cell = row.cut_left(icon);
+                        ui.picture(&IconRef::App(id.into()), cell);
+                        row.cut_left(gap);
+                    }
+                }
+            }
+        }
+        if active {
+            ui.p.fill(rect(r.cx() - 18.0, r.bottom() - 7.0, 36.0, 3.5), 2.0, c.accent);
+        }
+    }
+
+    let r = slot_rect(list.len());
+    ui.spot(r, tr("New desktop"), DESKTOP_RADIUS, Act::NewDesktop);
+    ui.text(tr("New desktop"), rect(r.x + 10.0, r.y + 4.0, r.w - 20.0, 24.0), 12.0, 500, c.dim);
+    let shot = rect(r.x + 8.0, r.y + 30.0, r.w - 16.0, r.h - 42.0);
+    if shot.h > 4.0 {
+        ui.p.fill(shot, 9.0, c.track);
+        ui.p.icon(g::ADD, shot, 22.0, c.text);
+    }
+}
+
 /// All windows of one app, as live pictures.
 fn app_windows(ui: &mut Ui, id: &str) {
     let st = ui.st;
@@ -700,16 +794,17 @@ fn app_windows(ui: &mut Ui, id: &str) {
     let mut area = ui.p.area();
     let player = preview_player(st, id);
     if let Some(p) = player {
-        let keys = area.cut_bottom(TRANSPORT).offset(0.0, -10.0);
+        let keys = area.cut_bottom(TRANSPORT);
         let cmd = |b| Cmd::Preview(p.key, b);
         let toggle = if p.playing { Button::Pause } else { Button::Play };
         super::home::transport_keys(ui, keys, p.playing, p.can_prev.then(|| cmd(Button::Previous)), p.can_play_pause.then(|| cmd(toggle)), p.can_next.then(|| cmd(Button::Next)));
     }
     let most = abreast(st, ui.ctx);
     let rows = list.len().div_ceil(most).max(1);
-    let step = ((area.h - 20.0) / rows as f32).min(176.0);
+    let gap = 6.0;
+    let card_h = ((area.h - (rows - 1) as f32 * gap) / rows as f32).min(PREVIEW.1);
     for (n, w) in list.iter().enumerate() {
-        let r = rect(13.0 + (n % most) as f32 * 236.0, 13.0 + (n / most) as f32 * step, PREVIEW.0, step - 6.0);
+        let r = rect((n % most) as f32 * (PREVIEW.0 + gap), (n / most) as f32 * (card_h + gap), PREVIEW.0, card_h);
         let on = w.hwnd == st.active;
         if on {
             ui.chosen(r, 15.0, 0.18);
@@ -860,13 +955,13 @@ mod tests {
             for (edge, off) in [(Edge::Left, 12.0), (Edge::Right, w - 12.0 - 38.0)] {
                 st.cfg.bar.edge = edge;
                 let s = size(&st, ctx, &what);
-                assert_eq!(s.0, cols as f32 * 236.0 + 20.0, "on {w}");
+                assert_eq!(s.0, cols as f32 * PREVIEW.0 + (cols - 1) as f32 * 6.0, "on {w}");
                 let (icon, r) = (rect(off, 900.0, 38.0, 38.0), crate::layout::above(&st, ctx, rect(off, 900.0, 38.0, 38.0), s, 10.0));
                 assert!(r.x >= icon.right() || r.right() <= icon.x, "{edge:?} on {w}: {r:?}");
             }
         }
         st.cfg.bar.edge = Edge::Bottom;
-        assert_eq!(size(&st, Ctx { apps: 10, monitor: 1, w: 720.0, h: 1280.0 }, &what).0, 4.0 * 236.0 + 20.0);
+        assert_eq!(size(&st, Ctx { apps: 10, monitor: 1, w: 720.0, h: 1280.0 }, &what).0, 4.0 * PREVIEW.0 + 3.0 * 6.0);
     }
 
     fn example() -> State {

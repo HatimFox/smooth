@@ -22,6 +22,7 @@ pub const PILL_H: f32 = 46.0;
 pub const SLOT: f32 = 42.0;
 /// The sprite of the mark, among those of the apps, and the picture for it among the chosen ones.
 pub const START: &str = "start:";
+const DESKTOPS: &str = "desktops:";
 pub const BIN: &str = "shell:RecycleBinFolder";
 /// The picture of a screenshot in the pill.
 const SHOT_H: f32 = 34.0;
@@ -1124,6 +1125,24 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             s.pic = Some(START.into());
         });
     }
+    f.add(SLOT, |ui, r| {
+        let a = cell(r, edge, 36.0, 32.0);
+        let count = st.desks.all.len();
+        let active = st.desks.shown.min(count.saturating_sub(1));
+        let num = (count > 1).then_some((active + 1).min(99) as u8);
+        let tip = st.desks.all.get(active).filter(|d| !d.name.is_empty()).map(|d| d.name.clone()).unwrap_or_else(|| {
+            if count > 1 {
+                tr("Desktop {}").replace("{}", &(active + 1).to_string())
+            } else {
+                tr("Virtual desktops").into()
+            }
+        });
+        ui.out.sprites.push(Sprite { key: DESKTOPS.into(), r: a.center(icon, icon), draw: Drawn::Desktops(num), badge: None, magnify: true });
+        let s = ui.spot(a, tr("Virtual desktops"), 11.0, Act::Toggle(What::Desktops));
+        s.alt = Act::TaskView;
+        s.tip = Some(tip);
+        s.pic = Some(DESKTOPS.into());
+    });
     let n = tasks.len().min(ctx.apps);
     for (i, t) in tasks[..n].iter().enumerate() {
         let title = if t.windows.is_empty() { 0.0 } else { title };
@@ -1813,7 +1832,7 @@ mod tests {
         use smooth_platform::desks;
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let mut st = State::new(Default::default(), plain());
-        st.desks.all = ["", "Work", ""].iter().enumerate().map(|(n, name)| desks::Desk { id: n.to_string(), name: name.to_string() }).collect();
+        st.desks.all = ["", "Work", ""].iter().enumerate().map(|(n, name)| desks::Desk { id: n.to_string(), name: name.to_string(), wallpaper: String::new() }).collect();
         for look in [Desks::Dots, Desks::Numbers] {
             st.cfg.bar.desktops = look;
             let w = [0, 1, 2].map(|n| {

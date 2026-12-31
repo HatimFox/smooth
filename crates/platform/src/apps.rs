@@ -391,8 +391,11 @@ pub fn icon(id: &str, px: i32, light: bool) -> Option<Pixels> {
         }
         let f: IShellItemImageFactory = it.cast().ok()?;
         let b = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
-        let p = image::from_hbitmap(b);
+        let mut p = image::from_hbitmap(b);
         let _ = DeleteObject(b.into());
+        if let Some(ref mut pix) = p {
+            smooth_core::icon::strip_shell_frame(&mut pix.bgra, pix.w as usize, pix.h as usize);
+        }
         p.map(image::trim)
     }
 }
@@ -418,6 +421,11 @@ fn drawn(it: &IShellItem, px: i32) -> Option<Pixels> {
         let (mut path, mut index, mut flags) = ([0u16; 1024], 0, 0);
         x.GetIconLocation(GIL_FORSHELL, &mut path, &mut index, &mut flags).ok()?;
         if flags & GIL_NOTFILENAME == 0 {
+            let loc = crate::util::text(&path);
+            if loc == "%1" {
+                let file = it.GetDisplayName(SIGDN_FILESYSPATH).map(take).ok()?;
+                return in_file(&HSTRING::from(&file), index, px);
+            }
             return in_file(PCWSTR(path.as_ptr()), index, px);
         }
         let mut h = HICON::default();

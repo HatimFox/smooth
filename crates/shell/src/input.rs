@@ -1284,6 +1284,10 @@ impl App {
         match act {
             // The program may turn something itself while the pointer is on its icon.
             Some(Act::Tray(_)) => return,
+            Some(Act::Toggle(What::Desktops)) => {
+                let steps = self.steps.turn(turn.delta, turn.fine, Instant::now());
+                return self.next_desk(-steps as isize);
+            }
             Some(act) if act.app().is_some() && self.st.cfg.bar.wheel != Wheel::Nothing => {
                 let (id, monitor) = (act.app().cloned().unwrap_or_default(), self.screens[n].m.id);
                 return self.wheel_over(id, monitor, turn.delta);
@@ -1406,11 +1410,17 @@ impl App {
         self.st.volume_until = Some(Instant::now() + LEVEL);
         self.st.louder = None;
         self.dirty |= topic::SOUND | topic::PILL;
+        if self.game {
+            self.leave_to_game();
+        }
     }
     pub fn brightness_shown(&mut self, percent: u8) {
         self.st.hush();
         self.st.light = Some((percent as f32 / 100.0, Instant::now() + LEVEL));
         self.dirty |= topic::PILL;
+        if self.game {
+            self.leave_to_game();
+        }
     }
 
     // Text.

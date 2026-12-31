@@ -18,6 +18,8 @@ pub struct Desk {
     pub id: String,
     /// The one it was given, or nothing.
     pub name: String,
+    /// Custom wallpaper path assigned to this desktop, or empty to inherit the active desktop wallpaper.
+    pub wallpaper: String,
 }
 /// All of them in order; there is always one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,9 +39,16 @@ fn guid(b: &[u8; 16]) -> String {
     format!("{{{a:08X}-{b:04X}-{c:04X}-{}-{}}}", hex(&d[..2]), hex(&d[2..]))
 }
 /// `ids` holds one after the other, `shown` one of them.
-fn sort_out(ids: &[u8], shown: &[u8], name: impl Fn(&str) -> String) -> Desks {
+fn sort_out(ids: &[u8], shown: &[u8], meta: impl Fn(&str) -> (String, String)) -> Desks {
     let ids = ids.as_chunks::<16>().0;
-    let all: Vec<Desk> = ids.iter().map(guid).map(|id| Desk { name: name(&id), id }).collect();
+    let all: Vec<Desk> = ids
+        .iter()
+        .map(guid)
+        .map(|id| {
+            let (name, wallpaper) = meta(&id);
+            Desk { id, name, wallpaper }
+        })
+        .collect();
     if all.is_empty() {
         return Desks::default();
     }
@@ -47,8 +56,13 @@ fn sort_out(ids: &[u8], shown: &[u8], name: impl Fn(&str) -> String) -> Desks {
 }
 fn read() -> Desks {
     let bytes = |name| util::reg_bytes(HKEY_CURRENT_USER, PLACE, name).unwrap_or_default();
-    let name = |id: &str| util::reg_text(HKEY_CURRENT_USER, &format!(r"{PLACE}\Desktops\{id}"), "Name").unwrap_or_default().trim().into();
-    sort_out(&bytes("VirtualDesktopIDs"), &bytes("CurrentVirtualDesktop"), name)
+    let meta = |id: &str| {
+        let sub = format!(r"{PLACE}\Desktops\{id}");
+        let name = util::reg_text(HKEY_CURRENT_USER, &sub, "Name").unwrap_or_default().trim().into();
+        let wallpaper = util::reg_text(HKEY_CURRENT_USER, &sub, "Wallpaper").unwrap_or_default().trim().into();
+        (name, wallpaper)
+    };
+    sort_out(&bytes("VirtualDesktopIDs"), &bytes("CurrentVirtualDesktop"), meta)
 }
 
 struct Event(HANDLE);
@@ -127,6 +141,26 @@ pub fn add() -> bool {
 pub fn close() -> bool {
     shortcut(&[VK_LCONTROL, VK_LWIN], VK_F4)
 }
+/// Close the desktop at `target` (switching to it first if it is not currently active).
+pub fn close_at(current: usize, target: usize) -> bool {
+    let by = target as isize - current as isize;
+    if by == 0 {
+        return close();
+    }
+    let step = move || shortcut(&[VK_LCONTROL, VK_LWIN], if by > 0 { VK_RIGHT } else { VK_LEFT });
+    if !step() {
+        return false;
+    }
+    util::thread("desk-close", move || {
+        for _ in 1..by.abs() {
+            std::thread::sleep(Duration::from_millis(30));
+            step();
+        }
+        std::thread::sleep(Duration::from_millis(55));
+        close();
+    });
+    true
+}
 pub fn task_view() -> bool {
     shortcut(&[VK_LWIN], VK_TAB)
 }
@@ -139,14 +173,14 @@ mod tests {
     fn desktops_as_windows_writes_them_down() {
         let one = [0xE9, 0x7D, 0xC4, 0x1E, 0xD0, 0x7F, 0x08, 0x49, 0xBB, 0x01, 0x0D, 0x64, 0xAB, 0x0A, 0xFC, 0x7A];
         let two = [0x40, 0x21, 0x34, 0xC8, 0xF0, 0x4C, 0xD0, 0x47, 0xA2, 0xB2, 0x6C, 0xA1, 0x17, 0x0E, 0xB8, 0x86];
-        let name = |id: &str| if id.starts_with("{C8") { "Work".to_string() } else { String::new() };
+        let meta = |id: &str| (if id.starts_with("{C8") { "Work".to_string() } else { String::new() }, String::new());
         // Something half written at the end does no harm.
-        let d = sort_out(&[&one[..], &two, &[0xAA, 0xBB]].concat(), &two, name);
-        assert_eq!(d.all[0], Desk { id: "{1EC47DE9-7FD0-4908-BB01-0D64AB0AFC7A}".into(), name: String::new() });
-        assert_eq!(d.all[1], Desk { id: "{C8342140-4CF0-47D0-A2B2-6CA1170EB886}".into(), name: "Work".into() });
+        let d = sort_out(&[&one[..], &two, &[0xAA, 0xBB]].concat(), &two, meta);
+        assert_eq!(d.all[0], Desk { id: "{1EC47DE9-7FD0-4908-BB01-0D64AB0AFC7A}".into(), name: String::new(), wallpaper: String::new() });
+        assert_eq!(d.all[1], Desk { id: "{C8342140-4CF0-47D0-A2B2-6CA1170EB886}".into(), name: "Work".into(), wallpaper: String::new() });
         assert_eq!((d.all.len(), d.shown), (2, 1));
-        assert_eq!(sort_out(&one, &[], name).shown, 0);
-        assert_eq!(sort_out(&[], &two, name), Desks::default(), "nobody has made a second one yet");
+        assert_eq!(sort_out(&one, &[], meta).shown, 0);
+        assert_eq!(sort_out(&[], &two, meta), Desks::default(), "nobody has made a second one yet");
     }
     #[test]
     fn watching_ends_when_nobody_cares() {

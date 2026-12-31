@@ -49,6 +49,8 @@ pub enum What {
     Quick(Quick),
     Widget(Island),
     Weather,
+    /// Virtual desktops overview panel with liquid gooey cards.
+    Desktops,
     /// The AI Companion chat window.
     Companion,
     /// Floating reaction sticker bubble above the companion island.
@@ -303,6 +305,8 @@ pub enum Act {
     Desktop(usize),
     NewDesktop,
     CloseDesktop,
+    /// Close a specific virtual desktop by index.
+    DesktopClose(usize),
     TaskView,
     EmptyRecycleBin,
     /// Say nothing more about that app, or only not when it flashes; or do it again.

@@ -15,7 +15,7 @@ use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::blink::{Blinks, REST};
 use smooth_core::color::Color;
 use smooth_core::config::{
-    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
+    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
 };
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::{comma, pair, tr};
@@ -853,7 +853,7 @@ impl App {
             self.cancel(Tick::Line);
         }
         self.sings = sings;
-        if self.st.cfg.bar.zone(Island::Desktops).is_none() && self.st.cfg.bar.scrolling != Scrolling::Desktops {
+        if !self.visible {
             self.to.desks = None;
         } else if self.to.desks.is_none() {
             self.to.desks = os::desks::watch(self.link.post(Msg::Desks));
@@ -1003,6 +1003,9 @@ impl App {
                 }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
+                if self.game {
+                    self.leave_to_game();
+                }
             }
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
@@ -2366,12 +2369,12 @@ impl App {
     }
     /// Whether the pill shows the brightness, and not Windows. That needs a bar that can be seen: on the lock screen there is none.
     fn tells_brightness(&self) -> bool {
-        self.st.cfg.pill.brightness && self.st.bright.is_some() && self.visible && !self.game && !self.run.trial && !self.screens.is_empty()
+        self.st.cfg.pill.brightness && self.st.bright.is_some() && self.visible && !self.run.trial && !self.screens.is_empty()
     }
     /// Something other than the keys has changed the volume, and Windows is about to say so.
     fn instead_of_bubble(&mut self) {
-        // Whoever leaves the volume keys to Windows wants its bubble, and in a game nothing of ours is in the way.
-        if keys::VOLUME.load(Relaxed) && !self.game {
+        // Whoever leaves the volume keys to Windows wants its bubble; otherwise replace it even over games.
+        if keys::VOLUME.load(Relaxed) {
             wins::hide_bubble(self.bubble.0);
             self.volume_shown();
         }
@@ -2386,7 +2389,8 @@ impl App {
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::SAME_APP.store(alt_tab && self.st.cfg.switcher.same_app, Relaxed);
-        keys::VOLUME.store(on && g.media_keys, Relaxed);
+        let media = !self.run.trial && g.media_keys;
+        keys::VOLUME.store(media, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
@@ -2398,7 +2402,7 @@ impl App {
         keys::COMPANION.store(on && companion, Relaxed);
         let companion_hud = !self.run.trial && companion;
         keys::COMPANION_HUD.store(companion_hud, Relaxed);
-        if win_only || alt_tab || companion_hud || on && (g.win_key || g.media_keys || clips || locks) {
+        if win_only || alt_tab || media || companion_hud || on && (g.win_key || clips || locks) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2834,7 +2838,7 @@ impl App {
             What::Weather | What::Calendar | What::Quick(_) => Island::Status,
             What::Companion => Island::Companion,
             What::Start if floats(&self.st, &what) => Island::Apps,
-            What::Windows(_) => Island::Apps,
+            What::Windows(_) | What::Desktops => Island::Apps,
             _ => Island::Pill,
         };
         let from = from.or_else(|| {
@@ -3075,10 +3079,17 @@ impl App {
     }
     /// On the screen of a game nothing of ours takes clicks, unless it was called there. The bar on another screen
     /// still does: a click that went through it would hit whatever is behind, and take the game's screen for nothing.
-    fn leave_to_game(&self) {
+    /// Whether the pill is actively displaying a volume or brightness OSD overlay.
+    fn osd_active(&self) -> bool {
+        let now = Instant::now();
+        self.st.volume_until.is_some_and(|t| t > now) || self.st.light.is_some_and(|l| l.1 > now)
+    }
+    /// Hide the whole window on every screen a game has taken, unless a panel or volume/brightness OSD is shown.
+    pub fn leave_to_game(&self) {
+        let osd = self.osd_active();
         for s in &self.screens {
             let called = !self.soft && self.shown.panel.as_ref().is_some_and(|p| p.monitor == s.m.id);
-            s.vanish(self.game && !called && taken(&self.covered, s.m.id));
+            s.vanish(self.game && !called && !osd && taken(&self.covered, s.m.id));
         }
     }
     /// Return the keyboard to whoever had it, if it is still with us.
@@ -4359,11 +4370,6 @@ impl App {
 
     pub fn companion_open_page(&mut self, page: smooth_core::agent::AgentPage) {
         use smooth_core::agent::AgentPage;
-        if page == AgentPage::Desktops {
-            let at = self.keyboard();
-            self.open_menu(What::Menu(Menu::Desktops), at.monitor, at.x, at.y);
-            return;
-        }
         let what = match page {
             AgentPage::SettingsGeneral => What::Settings(Page::General),
             AgentPage::SettingsLook => What::Settings(Page::Look),
@@ -4373,7 +4379,7 @@ impl App {
             AgentPage::SettingsAi => What::Settings(Page::Ai),
             AgentPage::Quick => What::Quick(Quick::Main),
             AgentPage::Home => What::Home,
-            AgentPage::Desktops => unreachable!(),
+            AgentPage::Desktops => What::Desktops,
             AgentPage::Clips => What::Clips,
             AgentPage::Weather => What::Weather,
         };

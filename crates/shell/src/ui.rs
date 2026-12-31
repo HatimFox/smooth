@@ -215,6 +215,8 @@ pub enum Drawn {
     Mark,
     /// The same as four plain squares.
     Squares,
+    /// Virtual desktops button; `Some(n)` shows the active desktop number badge when multiple desktops exist.
+    Desktops(Option<u8>),
 }
 impl Drawn {
     /// Whether it is the sign of Start, which turns while that is open.
@@ -229,6 +231,7 @@ impl PartialEq for Drawn {
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) | (Drawn::Squares, Drawn::Squares) => true,
+            (Drawn::Desktops(a), Drawn::Desktops(b)) => a == b,
             _ => false,
         }
     }
@@ -626,6 +629,15 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
                     _ => (s * 0.38, if (dx * dy > 0.0) != p.mirrored() { c.accent } else { c.accent.mix(c.text, 0.55) }),
                 };
                 p.fill(q, round, colour);
+            }
+        }
+        Drawn::Desktops(num) => {
+            p.icon(g::TASK_VIEW, r, r.h * 0.72, if num.is_some() { c.text } else { c.dim });
+            if let Some(n) = num {
+                let b = r.h * 0.5;
+                let badge = rect(r.right() - b, r.bottom() - b, b, b);
+                p.fill(badge, b / 2.0, c.accent);
+                p.text(&n.to_string(), badge, Ui::style(b * 0.72, 700, c.on_accent, Align::Center));
             }
         }
     }
