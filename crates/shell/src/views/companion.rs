@@ -1,6 +1,6 @@
 //! The living vector AI companion island (minimalist OLED robot eyes), floating reaction stickers,
 //! and AI chat panel (Ollama, Gemini, OpenAI-compatible).
-use crate::state::{Act, Field, Page, State, What};
+use crate::state::{Act, CompanionMode, Field, Page, State, What};
 use crate::ui::*;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
@@ -10,6 +10,8 @@ use smooth_core::color::{rgb, Color};
 use smooth_core::companion::{Mood, Sticker, WeatherMood};
 use smooth_core::config::{CompanionProvider, CompanionStyle};
 use smooth_core::i18n::tr;
+use smooth_core::snake::{Dir, SnakeOutcome, SnakePhase, GRID_H, GRID_W};
+use smooth_core::xo::{Cell, Outcome};
 use smooth_core::{rect, Rect};
 
 /// Width of the companion pill on the bar (`H = 40.0`).
@@ -280,6 +282,8 @@ pub fn draw_island(ui: &mut Ui, r: Rect) {
         Mood::Drowsy | Mood::Yawn | Mood::NodOff => Some(top.alpha(if dark { 0.04 } else { 0.03 })),
         Mood::Giggle => Some(top.mix(Color::WHITE, 0.16).alpha(if dark { 0.12 } else { 0.08 })),
         Mood::Celebrate => Some((if dark { rgb(0xfbbf24) } else { rgb(0xf59e0b) }).alpha(if dark { 0.15 } else { 0.10 })),
+        Mood::Nervous => Some((if dark { rgb(0x38bdf8) } else { rgb(0x0284c7) }).alpha(if dark { 0.13 } else { 0.08 })),
+        Mood::Sad => Some((if dark { rgb(0x60a5fa) } else { rgb(0x3b82f6) }).alpha(if dark { 0.10 } else { 0.06 })),
         Mood::Focus => Some(ui.c.accent.alpha(if dark { 0.11 } else { 0.07 })),
         Mood::Annoyed => Some((if dark { rgb(0xffb340) } else { rgb(0xd97706) }).alpha(if dark { 0.10 } else { 0.06 })),
         Mood::Angry => Some((if dark { rgb(0xff453a) } else { rgb(0xdc2626) }).alpha(if dark { 0.14 } else { 0.09 })),
@@ -424,6 +428,28 @@ pub fn draw_island(ui: &mut Ui, r: Rect) {
             let alpha = (1.0 - rise / 10.0).clamp(0.15, 0.9);
             ui.p.circle(r.cx() - 18.0, r.cy() + 2.0 - rise, 1.5, gold.alpha(alpha));
             ui.p.circle(r.cx() + 18.5, r.cy() + 3.0 - ((rise + 5.0) % 10.0), 1.4, (if dark { rgb(0xf472b6) } else { rgb(0xdb2777) }).alpha(alpha));
+        }
+        Mood::Nervous => {
+            // Wide worried eyes angled upward in the middle + animated cyan sweat drop.
+            let cols = (top.mix(if dark { rgb(0x7dd3fc) } else { rgb(0x0284c7) }, 0.30), bot);
+            draw_robot_eye_tilted(ui, (lx, cy - 0.6), (12.8, 13.6), closure, -10.0, cols);
+            draw_robot_eye_tilted(ui, (rx, cy - 0.6), (12.8, 13.6), closure, 10.0, cols);
+            let u = 1.0 - (comp.idle_anim_step as f32) / 28.0;
+            let drop_y = r.cy() - 8.0 + u * 14.0;
+            let alpha = (1.0 - (u - 0.72).max(0.0) * 3.5).clamp(0.20, 1.0);
+            let drop_col = (if dark { rgb(0x38bdf8) } else { rgb(0x0284c7) }).alpha(alpha);
+            let dx = r.cx() + 18.2;
+            ui.p.line(dx, drop_y - 2.4, dx, drop_y, 1.7, drop_col);
+            ui.p.circle(dx, drop_y + 0.6, 1.9, drop_col);
+        }
+        Mood::Sad => {
+            // Adorable drooping puppy-dog OLED eyes with a soft cool sigh pulse.
+            let u = 1.0 - (comp.idle_anim_step as f32) / 36.0;
+            let sigh = (u * std::f32::consts::PI).sin() * 1.4;
+            let sad_cols = if dark { (rgb(0x93c5fd), rgb(0x3b82f6)) } else { (rgb(0x3b82f6), rgb(0x1d4ed8)) };
+            let cols = (top.mix(sad_cols.0, 0.55), bot.mix(sad_cols.1, 0.55));
+            draw_robot_eye_tilted(ui, (lx, cy + 1.2 + sigh), (12.6, 9.8), closure, -13.0, cols);
+            draw_robot_eye_tilted(ui, (rx, cy + 1.2 + sigh), (12.6, 9.8), closure, 13.0, cols);
         }
         Mood::Focus => {
             // Calm, steady narrowed focus eyes framed by a subtle sleek visor bridge.
@@ -699,19 +725,14 @@ pub fn draw_sticker(ui: &mut Ui, sticker: Sticker) {
     }
 }
 
-/// Draws the AI Companion chat panel: live Vector header, scrollable chat history, quick actions, and composer.
+/// Draws the AI Companion panel: clean header, scrollable chat history (or XO mini-game), quick actions, and composer.
 pub fn draw_panel(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
 
-    // Header: interactive mini Vector face + active provider/model + Clear / Settings / Close.
+    // Header: title + subtitle + mode / float / settings / close buttons (the live robot stays on the bar / floating HUD).
     let mut head = a.cut_top(46.0);
     a.cut_top(8.0);
-    let face_box = head.cut_left(58.0).center(58.0, 38.0);
-    ui.p.fill(face_box, 19.0, c.well);
-    draw_island(ui, face_box);
-    ui.spot(face_box, tr("Say hi"), 19.0, Act::CompanionPet);
-    head.cut_left(10.0);
 
     ui.icon_button(head.cut_right(32.0).center(30.0, 30.0), g::CLOSE, tr("Close"), Act::Close);
     ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Companion)));
@@ -725,19 +746,75 @@ pub fn draw_panel(ui: &mut Ui) {
         }
     }));
     ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), if floating { g::UNPIN } else { g::PIN }, float_tip, float_act);
-    if !st.chat.is_empty() || st.chat_busy {
+    let mode = st.companion_mode;
+    let in_game = mode != CompanionMode::Chat;
+    let mode_btn = head.cut_right(34.0).center(30.0, 30.0);
+    if in_game {
+        ui.p.fill(mode_btn, 10.0, c.accent.alpha(if c.dark { 0.22 } else { 0.16 }));
+    }
+    ui.icon_button(
+        mode_btn,
+        if in_game { g::MESSAGE } else { g::GAMEPAD },
+        if in_game { tr("Chat") } else { tr("Play XO") },
+        Act::CompanionMode(if in_game { CompanionMode::Chat } else { CompanionMode::Xo }),
+    );
+    if in_game {
+        let (other_label, other_mode) = match mode {
+            CompanionMode::Xo => (tr("Snake"), CompanionMode::Snake),
+            _ => ("XO", CompanionMode::Xo),
+        };
+        let ow = (ui.p.measure(other_label, 11.5, 600).ceil() + 18.0).clamp(42.0, 86.0);
+        head.cut_right(4.0);
+        let pill = head.cut_right(ow).center(ow, 28.0);
+        ui.p.fill(pill, 10.0, c.track);
+        ui.center(other_label, pill, 11.5, 600, c.text);
+        ui.spot(pill, other_label, 10.0, Act::CompanionMode(other_mode));
+    } else if !st.chat.is_empty() || st.chat_busy {
         ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), g::DELETE, tr("Clear chat"), Act::CompanionClear);
     }
     head.cut_right(6.0);
-    ui.text(tr("Companion"), rect(head.x, head.y + 3.0, head.w, 22.0), 16.0, 600, c.text);
-    let sub = if st.chat_busy {
-        tr("Thinking…").to_string()
-    } else if st.hud_type_mode {
-        tr("HUD Type Mode · Esc to exit").to_string()
-    } else {
-        brain_summary(&st.cfg.companion)
+    let title = match mode {
+        CompanionMode::Chat => tr("Companion"),
+        CompanionMode::Xo => "XO",
+        CompanionMode::Snake => tr("Dual Snake"),
     };
-    ui.text(&sub, rect(head.x, head.y + 24.0, head.w, 18.0), 12.0, if st.hud_type_mode { 600 } else { 400 }, if st.chat_busy || st.hud_type_mode { c.accent } else { c.dim });
+    ui.text(title, rect(head.x, head.y + 3.0, head.w, 22.0), 16.0, 600, c.text);
+    let (sub, sub_accent) = match mode {
+        CompanionMode::Xo => {
+            if st.xo.bot_thinking {
+                (tr("Thinking…").to_string(), true)
+            } else {
+                (tr("Companion").to_string(), false)
+            }
+        }
+        CompanionMode::Snake => match st.snake.phase {
+            SnakePhase::Playing => (tr("Arrows · Space to pause").to_string(), true),
+            SnakePhase::Paused => (tr("Paused").to_string(), false),
+            _ => (tr("Companion").to_string(), false),
+        },
+        CompanionMode::Chat => {
+            if st.chat_busy {
+                (tr("Thinking…").to_string(), true)
+            } else if st.hud_type_mode {
+                (tr("HUD Type Mode · Esc to exit").to_string(), true)
+            } else {
+                (brain_summary(&st.cfg.companion), false)
+            }
+        }
+    };
+    ui.text(&sub, rect(head.x, head.y + 24.0, head.w, 18.0), 12.0, if sub_accent { 600 } else { 400 }, if sub_accent { c.accent } else { c.dim });
+
+    match mode {
+        CompanionMode::Xo => {
+            draw_xo_panel(ui, a);
+            return;
+        }
+        CompanionMode::Snake => {
+            draw_snake_panel(ui, a);
+            return;
+        }
+        CompanionMode::Chat => {}
+    }
 
     // Bottom composer row (text field + send button).
     let mut composer = a.cut_bottom(40.0);
@@ -850,6 +927,9 @@ fn chat_body_height(ui: &Ui, area_w: f32) -> f32 {
 
 /// Draws the scrollable message list inside `What::Companion`.
 pub fn body_panel(ui: &mut Ui) {
+    if ui.st.companion_mode != CompanionMode::Chat {
+        return;
+    }
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
     a.cut_top(4.0);
@@ -943,5 +1023,321 @@ pub fn body_panel(ui: &mut Ui) {
             ui.p.circle(b.x + 16.0 + i as f32 * 7.0, b.cy() + lift, 2.3, c.accent);
         }
         ui.text(tr("Thinking…"), rect(b.x + 42.0, b.y, b.w - 50.0, b.h), 12.5, 400, c.dim);
+    }
+}
+
+/// Draws the interactive XO (Tic-Tac-Toe) mini-game inside `What::Companion`.
+fn draw_xo_panel(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let xo = &st.xo;
+    let bot_col = if c.dark { rgb(0xfb7185) } else { rgb(0xe11d48) };
+    let win_col = match xo.outcome {
+        Outcome::PlayerWin(_) => Some(c.accent),
+        Outcome::BotWin(_) => Some(bot_col),
+        _ => None,
+    };
+
+    // 1. Live speech/reaction bubble with vertically centered text.
+    let quip_box = a.cut_top(44.0);
+    a.cut_top(10.0);
+    let quip_bg = match xo.outcome {
+        Outcome::PlayerWin(_) => c.accent.alpha(if c.dark { 0.18 } else { 0.12 }),
+        Outcome::BotWin(_) => bot_col.alpha(if c.dark { 0.18 } else { 0.12 }),
+        _ => c.card,
+    };
+    ui.p.fill(quip_box, 13.0, quip_bg);
+    if let Some(col) = win_col {
+        ui.p.stroke(quip_box, 13.0, 1.0, col.alpha(0.42));
+    }
+    let quip_text = if xo.quip.is_empty() { tr("Play XO") } else { xo.quip.as_str() };
+    let quip_w = (quip_box.w - 24.0).max(80.0);
+    let quip_weight = if xo.outcome != Outcome::Ongoing { 600 } else { 500 };
+    let quip_h = ui.p.shared().measure(quip_text, 12.5, quip_weight, Some(quip_w)).1.ceil().min(quip_box.h - 6.0);
+    let inner_q = rect(quip_box.x + 12.0, quip_box.cy() - quip_h * 0.5, quip_w, quip_h);
+    ui.p.text(quip_text, inner_q, smooth_compose::TextStyle { size: 12.5, weight: quip_weight, align: smooth_compose::Align::Center, color: c.text, wrap: true });
+
+    // 2. Compact 3-column scoreboard (You · Draw · Bot).
+    let score_row = a.cut_top(46.0);
+    a.cut_top(12.0);
+    let sgap = 8.0;
+    let sw = ((score_row.w - sgap * 2.0) / 3.0).floor();
+    let stats = [
+        (tr("You"), xo.score.wins, c.accent, matches!(xo.outcome, Outcome::PlayerWin(_))),
+        (tr("Draw"), xo.score.draws, c.dim, xo.outcome == Outcome::Draw),
+        (tr("Bot"), xo.score.losses, bot_col, matches!(xo.outcome, Outcome::BotWin(_))),
+    ];
+    for (idx, (label, count, col, active)) in stats.into_iter().enumerate() {
+        let sx = score_row.x + idx as f32 * (sw + sgap);
+        let w = if idx == 2 { score_row.right() - sx } else { sw };
+        let card = rect(sx, score_row.y, w, score_row.h);
+        ui.p.fill(card, 12.0, if active { col.alpha(if c.dark { 0.20 } else { 0.14 }) } else { c.well });
+        if active {
+            ui.p.stroke(card, 12.0, 1.0, col.alpha(0.45));
+        }
+        ui.center(&count.to_string(), rect(card.x, card.y + 5.0, card.w, 20.0), 15.5, 700, if count > 0 || active { col } else { c.text });
+        ui.center(label, rect(card.x, card.y + 25.0, card.w, 16.0), 11.0, 500, c.dim);
+    }
+
+    // 3. Bottom footer actions (Rematch/New round + Reset score + Chat).
+    let mut foot = a.cut_bottom(36.0);
+    a.cut_bottom(12.0);
+    let chat_label = tr("Chat");
+    let chat_w = (ui.p.measure(chat_label, 12.0, 600).ceil() + 34.0).clamp(72.0, 118.0);
+    let chat_r = foot.cut_right(chat_w);
+    foot.cut_right(8.0);
+    ui.button(chat_r, Some(g::MESSAGE), chat_label, Kind::Normal, Act::CompanionMode(CompanionMode::Chat));
+    if xo.score.total() > 0 {
+        let reset_r = foot.cut_right(36.0);
+        foot.cut_right(8.0);
+        ui.p.fill(reset_r, 12.0, c.track);
+        ui.icon_button(reset_r, g::REFRESH, tr("Reset score"), Act::CompanionXoResetScore);
+    }
+    let finished = xo.outcome != Outcome::Ongoing;
+    let new_label = if finished { tr("Rematch") } else { tr("New round") };
+    ui.button(foot, Some(g::PLAY), new_label, if finished { Kind::Primary } else { Kind::Normal }, Act::CompanionXoNew);
+
+    // 4. Centered 3×3 vector XO board (generous size with focus kept hidden inside the robot's mind).
+    let side = a.h.min(a.w).min(256.0).floor();
+    let board = a.center(side, side);
+    let gap = 8.0;
+    let cell_s = ((side - gap * 2.0) / 3.0).floor();
+    let win_line = match xo.outcome {
+        Outcome::PlayerWin(l) | Outcome::BotWin(l) => Some(l),
+        _ => None,
+    };
+
+    let cell_rect = |i: usize| -> Rect {
+        let (col, row) = ((i % 3) as f32, (i / 3) as f32);
+        rect(board.x + col * (cell_s + gap), board.y + row * (cell_s + gap), cell_s, cell_s)
+    };
+
+    for i in 0..9 {
+        let r = cell_rect(i);
+        let in_win = win_line.is_some_and(|l| l.contains(&i));
+        let is_last = xo.last_move == Some(i) && xo.outcome == Outcome::Ongoing;
+        let bg = if in_win { win_col.unwrap_or(c.accent).alpha(if c.dark { 0.24 } else { 0.16 }) } else { c.card };
+        ui.p.fill(r, 14.0, bg);
+        if in_win {
+            ui.p.stroke(r, 14.0, 1.5, win_col.unwrap_or(c.accent).alpha(0.60));
+        } else if is_last {
+            let stroke = if xo.board[i] == Cell::Bot { bot_col } else { c.accent };
+            ui.p.stroke(r, 14.0, 1.2, stroke.alpha(0.42));
+        }
+
+        let mark = (cell_s * 0.24).clamp(11.0, 17.0);
+        match xo.board[i] {
+            Cell::Player => {
+                if c.dark {
+                    ui.p.line(r.cx() - mark, r.cy() - mark, r.cx() + mark, r.cy() + mark, 8.0, c.accent.alpha(0.20));
+                    ui.p.line(r.cx() + mark, r.cy() - mark, r.cx() - mark, r.cy() + mark, 8.0, c.accent.alpha(0.20));
+                }
+                ui.p.line(r.cx() - mark, r.cy() - mark, r.cx() + mark, r.cy() + mark, 4.6, c.accent);
+                ui.p.line(r.cx() + mark, r.cy() - mark, r.cx() - mark, r.cy() + mark, 4.6, c.accent);
+            }
+            Cell::Bot => {
+                if c.dark {
+                    ui.p.ring(r.cx(), r.cy(), mark, 8.0, 1.0, bot_col.alpha(0.20), bot_col.alpha(0.20));
+                }
+                ui.p.ring(r.cx(), r.cy(), mark, 4.6, 1.0, bot_col, bot_col);
+            }
+            Cell::Empty if xo.outcome == Outcome::Ongoing && !xo.bot_thinking => {
+                ui.spot(r, &format!("XO {}", i + 1), 14.0, Act::CompanionXoPlay(i));
+            }
+            Cell::Empty => {}
+        }
+    }
+
+    // Glowing strike-through line across the 3 winning tiles.
+    if let (Some(line), Some(col)) = (win_line, win_col) {
+        let a_c = cell_rect(line[0]);
+        let b_c = cell_rect(line[2]);
+        ui.p.line(a_c.cx(), a_c.cy(), b_c.cx(), b_c.cy(), 8.5, col.alpha(if c.dark { 0.30 } else { 0.22 }));
+        ui.p.line(a_c.cx(), a_c.cy(), b_c.cx(), b_c.cy(), 3.6, col);
+    }
+}
+
+/// Draws a sleek GitHub-contribution-tile snake with 4-step intensity fade and tiny directional eyes (or X eyes when crashed).
+fn draw_snake_body(ui: &mut Ui, segs: &[(i8, i8)], dir: Dir, origin: (f32, f32), cell: f32, col: Color, crashed: bool) {
+    let dark = ui.c.dark;
+    let n = segs.len();
+    let pad = (cell * 0.11).clamp(1.0, 1.8);
+    let rad = (cell * 0.24).clamp(2.4, 3.6);
+    for (i, &(gx, gy)) in segs.iter().enumerate().rev() {
+        let r = rect(origin.0 + gx as f32 * cell, origin.1 + gy as f32 * cell, cell, cell);
+        if i == 0 {
+            let hr = r.inset(pad * 0.65, pad * 0.65);
+            if dark {
+                ui.p.fill(hr.inset(-1.2, -1.2), rad + 1.2, col.alpha(0.24));
+            }
+            ui.p.fill(hr, rad + 0.5, col.mix(Color::WHITE, if dark { 0.14 } else { 0.0 }));
+            let (dx, dy) = dir.delta();
+            let (fx, fy) = (dx as f32 * hr.w * 0.20, dy as f32 * hr.h * 0.20);
+            let (px, py) = (-dy as f32 * hr.w * 0.22, dx as f32 * hr.h * 0.22);
+            let eye_col = if dark { rgb(0x0b1020) } else { Color::WHITE };
+            if crashed {
+                // Cute tiny X-eyes on impact so it's unmistakable which snake crashed!
+                let s = (cell * 0.13).clamp(1.4, 2.2);
+                for (ex, ey) in [(hr.cx() + fx + px, hr.cy() + fy + py), (hr.cx() + fx - px, hr.cy() + fy - py)] {
+                    ui.p.line(ex - s, ey - s, ex + s, ey + s, 1.3, eye_col);
+                    ui.p.line(ex + s, ey - s, ex - s, ey + s, 1.3, eye_col);
+                }
+            } else {
+                let er = (cell * 0.11).clamp(1.2, 1.9);
+                ui.p.circle(hr.cx() + fx + px, hr.cy() + fy + py, er, eye_col);
+                ui.p.circle(hr.cx() + fx - px, hr.cy() + fy - py, er, eye_col);
+            }
+        } else {
+            // GitHub contribution intensity levels along the body.
+            let t = i as f32 / (n.max(2) as f32);
+            let alpha = if t < 0.30 {
+                0.92
+            } else if t < 0.62 {
+                0.72
+            } else {
+                0.50
+            };
+            let sr = r.inset(pad, pad);
+            ui.p.fill(sr, rad, col.alpha(alpha));
+        }
+    }
+}
+
+/// Draws the interactive Dual Snake (Player vs Companion Robot) mini-game inside `What::Companion`.
+fn draw_snake_panel(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let sn = &st.snake;
+    let bot_col = if c.dark { rgb(0xfb7185) } else { rgb(0xe11d48) };
+    let apple_col = if c.dark { rgb(0x4ade80) } else { rgb(0x16a34a) };
+    let win_col = match sn.phase {
+        SnakePhase::Over(SnakeOutcome::PlayerWin) => Some(c.accent),
+        SnakePhase::Over(SnakeOutcome::BotWin) => Some(bot_col),
+        _ => None,
+    };
+
+    // 1. Live vertically centered speech/reaction bubble.
+    let quip_box = a.cut_top(40.0);
+    a.cut_top(8.0);
+    let quip_bg = match sn.phase {
+        SnakePhase::Over(SnakeOutcome::PlayerWin) => c.accent.alpha(if c.dark { 0.18 } else { 0.12 }),
+        SnakePhase::Over(SnakeOutcome::BotWin) => bot_col.alpha(if c.dark { 0.18 } else { 0.12 }),
+        _ => c.card,
+    };
+    ui.p.fill(quip_box, 13.0, quip_bg);
+    if let Some(col) = win_col {
+        ui.p.stroke(quip_box, 13.0, 1.0, col.alpha(0.42));
+    }
+    let quip_text = if sn.quip.is_empty() { tr("Play Snake") } else { sn.quip.as_str() };
+    let quip_w = (quip_box.w - 24.0).max(80.0);
+    let quip_weight = if matches!(sn.phase, SnakePhase::Over(_)) { 600 } else { 500 };
+    let quip_h = ui.p.shared().measure(quip_text, 12.5, quip_weight, Some(quip_w)).1.ceil().min(quip_box.h - 6.0);
+    let inner_q = rect(quip_box.x + 12.0, quip_box.cy() - quip_h * 0.5, quip_w, quip_h);
+    ui.p.text(quip_text, inner_q, smooth_compose::TextStyle { size: 12.5, weight: quip_weight, align: smooth_compose::Align::Center, color: c.text, wrap: true });
+
+    // 2. Compact 3-column scoreboard (You · Draw · Bot) with live round apple counters.
+    let score_row = a.cut_top(44.0);
+    a.cut_top(8.0);
+    let sgap = 8.0;
+    let sw = ((score_row.w - sgap * 2.0) / 3.0).floor();
+    let you_lbl = if sn.player_apples > 0 { format!("{} · {}", tr("You"), sn.player_apples) } else { tr("You").into() };
+    let bot_lbl = if sn.bot_apples > 0 { format!("{} · {}", tr("Bot"), sn.bot_apples) } else { tr("Bot").into() };
+    let stats = [
+        (you_lbl, sn.score.wins, c.accent, sn.phase == SnakePhase::Over(SnakeOutcome::PlayerWin)),
+        (tr("Draw").to_string(), sn.score.draws, c.dim, sn.phase == SnakePhase::Over(SnakeOutcome::Draw)),
+        (bot_lbl, sn.score.losses, bot_col, sn.phase == SnakePhase::Over(SnakeOutcome::BotWin)),
+    ];
+    for (idx, (label, count, col, active)) in stats.into_iter().enumerate() {
+        let sx = score_row.x + idx as f32 * (sw + sgap);
+        let w = if idx == 2 { score_row.right() - sx } else { sw };
+        let card = rect(sx, score_row.y, w, score_row.h);
+        ui.p.fill(card, 12.0, if active { col.alpha(if c.dark { 0.20 } else { 0.14 }) } else { c.well });
+        if active {
+            ui.p.stroke(card, 12.0, 1.0, col.alpha(0.45));
+        }
+        ui.center(&count.to_string(), rect(card.x, card.y + 4.0, card.w, 20.0), 15.5, 700, if count > 0 || active { col } else { c.text });
+        ui.center(&label, rect(card.x, card.y + 24.0, card.w, 16.0), 11.0, 500, c.dim);
+    }
+
+    // 3. Bottom footer actions (Play/Pause/Resume/Rematch + Reset score + Chat).
+    let mut foot = a.cut_bottom(36.0);
+    a.cut_bottom(10.0);
+    let chat_label = tr("Chat");
+    let chat_w = (ui.p.measure(chat_label, 12.0, 600).ceil() + 34.0).clamp(72.0, 118.0);
+    let chat_r = foot.cut_right(chat_w);
+    foot.cut_right(8.0);
+    ui.button(chat_r, Some(g::MESSAGE), chat_label, Kind::Normal, Act::CompanionMode(CompanionMode::Chat));
+    if sn.score.total() > 0 || sn.phase == SnakePhase::Paused {
+        let reset_r = foot.cut_right(36.0);
+        foot.cut_right(8.0);
+        ui.p.fill(reset_r, 12.0, c.track);
+        ui.icon_button(reset_r, g::REFRESH, tr("Reset score"), Act::CompanionSnakeResetScore);
+    }
+    match sn.phase {
+        SnakePhase::Ready => ui.button(foot, Some(g::PLAY), tr("Play"), Kind::Primary, Act::CompanionSnakeToggle),
+        SnakePhase::Playing => ui.button(foot, Some(g::PAUSE), tr("Pause"), Kind::Normal, Act::CompanionSnakeToggle),
+        SnakePhase::Paused => ui.button(foot, Some(g::PLAY), tr("Resume"), Kind::Primary, Act::CompanionSnakeToggle),
+        SnakePhase::Over(_) => ui.button(foot, Some(g::PLAY), tr("Rematch"), Kind::Primary, Act::CompanionSnakeNew),
+    };
+
+    // 4. Crisp 26×17 GitHub-contribution-graph Dual Snake Arena.
+    let cell = (a.w / GRID_W as f32).min(a.h / GRID_H as f32).floor().max(10.0);
+    let (aw, ah) = (cell * GRID_W as f32, cell * GRID_H as f32);
+    let arena = a.center(aw, ah);
+    let frame = arena.inset(-5.0, -5.0);
+    ui.p.fill(frame, 14.0, if c.dark { rgb(0x0d1117).alpha(0.75) } else { c.well });
+    let border = if sn.phase == SnakePhase::Playing {
+        c.accent.alpha(if c.dark { 0.48 } else { 0.42 })
+    } else if let Some(col) = win_col {
+        col.alpha(0.55)
+    } else {
+        c.line
+    };
+    ui.p.stroke(frame, 14.0, if sn.phase == SnakePhase::Playing { 1.4 } else { 1.0 }, border);
+
+    // GitHub-style matrix of subtle rounded empty contribution squares.
+    let tile_pad = (cell * 0.12).clamp(1.1, 1.8);
+    let tile_rad = (cell * 0.24).clamp(2.4, 3.4);
+    let tile_col = if c.dark { rgb(0x161b22).mix(Color::WHITE, 0.04) } else { c.card.mix(c.dim, 0.10) };
+    for gy in 0..GRID_H {
+        let y = arena.y + gy as f32 * cell;
+        for gx in 0..GRID_W {
+            let x = arena.x + gx as f32 * cell;
+            ui.p.fill(rect(x, y, cell, cell).inset(tile_pad, tile_pad), tile_rad, tile_col);
+        }
+    }
+
+    // Draw the glowing emerald GitHub-tile apple.
+    let ar = rect(arena.x + sn.apple.0 as f32 * cell, arena.y + sn.apple.1 as f32 * cell, cell, cell).inset(tile_pad * 0.7, tile_pad * 0.7);
+    if c.dark {
+        ui.p.fill(ar.inset(-1.5, -1.5), tile_rad + 1.5, apple_col.alpha(0.28));
+    }
+    ui.p.fill(ar, tile_rad + 0.5, apple_col);
+    ui.p.circle(ar.cx() - ar.w * 0.16, ar.cy() - ar.h * 0.16, (cell * 0.10).clamp(1.1, 1.7), Color::WHITE.alpha(0.75));
+
+    // Draw both snakes; draw the crashed snake on top so the head-on-body impact is clearly visible!
+    let bot_crashed = matches!(sn.phase, SnakePhase::Over(SnakeOutcome::PlayerWin | SnakeOutcome::Draw));
+    let player_crashed = matches!(sn.phase, SnakePhase::Over(SnakeOutcome::BotWin | SnakeOutcome::Draw));
+    if bot_crashed && !player_crashed {
+        draw_snake_body(ui, sn.player.segments(), sn.player.dir, (arena.x, arena.y), cell, c.accent, false);
+        draw_snake_body(ui, sn.bot.segments(), sn.bot.dir, (arena.x, arena.y), cell, bot_col, true);
+    } else {
+        draw_snake_body(ui, sn.bot.segments(), sn.bot.dir, (arena.x, arena.y), cell, bot_col, bot_crashed);
+        draw_snake_body(ui, sn.player.segments(), sn.player.dir, (arena.x, arena.y), cell, c.accent, player_crashed);
+    }
+
+    // Crisp glowing impact ring around the exact collision square!
+    if let Some((cx, cy)) = sn.crash_at {
+        let cr = rect(arena.x + cx as f32 * cell, arena.y + cy as f32 * cell, cell, cell);
+        let boom = if c.dark { rgb(0xfacc15) } else { rgb(0xd97706) };
+        ui.p.ring(cr.cx(), cr.cy(), cell * 0.62, 2.2, 1.0, boom.alpha(0.90), boom.alpha(0.90));
+    }
+
+    // Subtle translucent pill badge when Paused so arrow keys feel unmistakably free.
+    if sn.phase == SnakePhase::Paused {
+        let lbl = tr("Paused");
+        let pw = (ui.p.measure(lbl, 13.0, 600).ceil() + 28.0).max(90.0);
+        let pill = arena.center(pw, 32.0);
+        ui.p.fill(pill, 16.0, c.solid.alpha(0.88));
+        ui.p.stroke(pill, 16.0, 1.0, c.line);
+        ui.center(lbl, pill, 13.0, 600, c.text);
     }
 }

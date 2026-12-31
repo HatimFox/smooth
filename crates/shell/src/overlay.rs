@@ -110,7 +110,7 @@ fn place_of_with(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect
         w if centred(st, w) => views::start::middle(st, ctx, s),
         What::StartFolder(_) => p.from.center(s.0, s.1),
         What::Note => p.from,
-        What::Companion if st.cfg.companion.floating || shown.is_some_and(|sh| sh.panel_pos.is_some()) || st.cfg.companion.panel_x.is_some() => {
+        What::Companion if st.cfg.companion.floating => {
             let anchor = comp_rect.unwrap_or(p.from);
             let float_drag = shown.is_some_and(|sh| sh.float_pos.is_some() && sh.panel_pos.is_none());
             let saved = if float_drag { None } else { shown.and_then(|sh| sh.panel_pos).or_else(|| st.cfg.companion.panel_x.zip(st.cfg.companion.panel_y)) };

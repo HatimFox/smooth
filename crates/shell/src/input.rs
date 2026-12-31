@@ -251,7 +251,8 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, at);
                     }
-                    (slot, Some(key)) if far > APP_DRAG && *slot != Slot::Bar(Island::Apps) && !self.st.cfg.bar.locked => {
+                    // Tray icons in Quick Settings / background can also be rearranged while islands are locked.
+                    (slot, Some(key)) if far > APP_DRAG && *slot != Slot::Bar(Island::Apps) => {
                         let (slot, place) = (*slot, *place);
                         self.hide_tip();
                         self.squeeze(n, slot, false);
@@ -750,9 +751,9 @@ impl App {
                 self.grab = Grab::Sheet((x, y), self.st.settings_at);
                 return;
             }
-            // Grabbing the header bar of the companion chat window drags it freely anywhere on screen
-            // without stealing focus from the currently active application.
-            if slot == Slot::Pop && button == Button::Left && self.panel() == Some(&What::Companion) {
+            // Grabbing the header bar of the floating companion window drags it freely anywhere on screen
+            // without stealing focus from the currently active application. In docked mode it stays fixed like other panels.
+            if slot == Slot::Pop && button == Button::Left && self.panel() == Some(&What::Companion) && self.st.cfg.companion.floating {
                 if let Some(surf) = self.screens[n].surface(Slot::Pop) {
                     if y - surf.rect.y <= 70.0 {
                         let (dx, dy) = (x - surf.rect.x, y - surf.rect.y);
@@ -2084,6 +2085,12 @@ impl App {
                     self.dirty |= topic::EDIT;
                 }
             }
+            Key::CompanionGameDir(dx, dy) => {
+                if let Some(dir) = smooth_core::snake::Dir::from_delta(dx, dy) {
+                    self.companion_snake_steer(dir);
+                }
+            }
+            Key::CompanionGamePause => self.companion_snake_pause(),
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => {

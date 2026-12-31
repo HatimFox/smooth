@@ -45,6 +45,7 @@ pub mod release;
 pub mod removal;
 pub mod search;
 pub mod secrets;
+pub mod snake;
 pub mod start;
 pub mod stash;
 pub mod stats;
@@ -54,6 +55,7 @@ pub mod toast;
 pub mod tray_menu;
 pub mod usage;
 pub mod wheel;
+pub mod xo;
 
 pub use smooth_shapes::{color, geom, rect, Rect};
 

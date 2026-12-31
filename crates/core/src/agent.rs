@@ -76,6 +76,8 @@ pub enum AgentAction {
     CompanionFloating(bool),
     CompanionHideFromCapture(bool),
     CompanionClickThrough(bool),
+    PlayXo,
+    PlaySnake,
     ClearChat,
 }
 
@@ -862,6 +864,21 @@ fn parse_single_clause(raw: &str, cfg: &Config, ar: bool) -> Option<(AgentAction
     if has_any(&n, &["clear chat", "امسح المحادثه", "مسح المحادثه", "فرغ المحادثه"]) {
         let msg = if ar { "تم مسح المحادثة." } else { "Cleared the chat." };
         return Some((AgentAction::ClearChat, msg.into()));
+    }
+
+    // 10b. Companion mini-games (Dual Snake & XO).
+    let wants_snake = has_any(&n, &["snake", "ثعبان", "افعى", "أفعى", "افعتان", "أفعتان", "افعتين", "أفعتين", "الدوده", "الدودة"]);
+    if wants_snake {
+        let msg =
+            if ar { "هيا نلعب الأفعتان! اضغط ابدأ ووجّه أفعى الـ Smooth بالأسهم." } else { "Let's play Dual Snake! Hit Play and steer with the arrow keys." };
+        return Some((AgentAction::PlaySnake, msg.into()));
+    }
+    let wants_xo_word = n.split_whitespace().any(|w| matches!(w, "xo" | "x-o" | "tictactoe"))
+        || has_any(&n, &["tic tac toe", "tic-tac-toe", "x o", "اكس او", "اكس أو", "لعبه xo", "لعبة xo", "العب xo", "لنلعب xo", "نلعب xo"]);
+    let wants_play_generic = has_any(&n, &["play with me", "play a game", "play game", "العب معي", "نلعب لعبه", "لنلعب", "هيا نلعب", "اريد اللعب", "بدي العب"]);
+    if wants_xo_word || wants_play_generic {
+        let msg = if ar { "هيا نلعب XO! ابدأ أنت بـ X ولنرَ من سيفوز." } else { "Let's play XO! You're X — let's see who wins." };
+        return Some((AgentAction::PlayXo, msg.into()));
     }
     if has_any(&n, &["reset quick tiles", "اعاده ضبط البلاطات"]) {
         let msg = if ar { "تمت إعادة البلاطات الأربع إلى الوضع الافتراضي." } else { "Reset the four quick tiles to defaults." };
@@ -3816,5 +3833,17 @@ mod tests {
         assert_eq!(ct_on.actions, vec![AgentAction::CompanionClickThrough(true)]);
         let ct_off = try_execute_command("disable click through", &cfg).unwrap();
         assert_eq!(ct_off.actions, vec![AgentAction::CompanionClickThrough(false)]);
+
+        // XO & Dual Snake mini-game triggers (Arabic & English).
+        let xo_ar = try_execute_command("لنلعب XO", &cfg).unwrap();
+        assert_eq!(xo_ar.actions, vec![AgentAction::PlayXo]);
+        let xo_en = try_execute_command("play tic tac toe", &cfg).unwrap();
+        assert_eq!(xo_en.actions, vec![AgentAction::PlayXo]);
+        let xo_ar2 = try_execute_command("العب اكس او", &cfg).unwrap();
+        assert_eq!(xo_ar2.actions, vec![AgentAction::PlayXo]);
+        let snake_ar = try_execute_command("العب أفعتان", &cfg).unwrap();
+        assert_eq!(snake_ar.actions, vec![AgentAction::PlaySnake]);
+        let snake_en = try_execute_command("play snake", &cfg).unwrap();
+        assert_eq!(snake_en.actions, vec![AgentAction::PlaySnake]);
     }
 }

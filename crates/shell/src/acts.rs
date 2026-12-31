@@ -402,6 +402,15 @@ impl App {
                 self.st.drafts.insert(Field::CompanionModel, TextBox::new(&model));
                 self.set(move |c| c.companion.model = model);
             }
+            Act::CompanionMode(mode) => self.companion_set_mode(mode),
+            Act::CompanionGameXo => self.companion_open_xo(),
+            Act::CompanionGameSnake => self.companion_open_snake(),
+            Act::CompanionXoPlay(idx) => self.companion_xo_play(idx),
+            Act::CompanionXoNew => self.companion_xo_new(),
+            Act::CompanionXoResetScore => self.companion_xo_reset_score(),
+            Act::CompanionSnakeToggle => self.companion_snake_toggle(),
+            Act::CompanionSnakeNew => self.companion_snake_new(),
+            Act::CompanionSnakeResetScore => self.companion_snake_reset_score(),
             Act::CopyText => {
                 self.close(false);
                 crate::pick::text_region(&self.link, smooth_core::i18n::language_code().to_string(), self.st.pal.accent);

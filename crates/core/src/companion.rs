@@ -39,6 +39,8 @@ pub enum Mood {
     Yawn,
     NodOff,
     Celebrate,
+    Nervous,
+    Sad,
     Weather(WeatherMood),
 }
 
@@ -517,7 +519,20 @@ impl Companion {
             || self.sticker == Some(Sticker::Alert)
             || matches!(
                 self.mood,
-                Mood::Annoyed | Mood::Angry | Mood::Held | Mood::Dizzy | Mood::Thinking | Mood::Speaking | Mood::Giggle | Mood::Scan | Mood::Yawn | Mood::NodOff | Mood::Celebrate | Mood::Weather(_)
+                Mood::Annoyed
+                    | Mood::Angry
+                    | Mood::Held
+                    | Mood::Dizzy
+                    | Mood::Thinking
+                    | Mood::Speaking
+                    | Mood::Giggle
+                    | Mood::Scan
+                    | Mood::Yawn
+                    | Mood::NodOff
+                    | Mood::Celebrate
+                    | Mood::Nervous
+                    | Mood::Sad
+                    | Mood::Weather(_)
             )
     }
 
@@ -1242,6 +1257,155 @@ impl Companion {
             3600
         } else {
             2800
+        }
+    }
+
+    /// Applies an expressive Companion reaction during a mini-game (such as XO).
+    /// Returns the reset delay in milliseconds.
+    pub fn on_xo_reaction(&mut self, reaction: crate::xo::XoReaction, gaze: (f32, f32), stickers: bool) -> u64 {
+        use crate::xo::XoReaction;
+        self.asleep = false;
+        self.blink_step = 0;
+        self.dizzy_step = 0;
+        self.dance_step = 0;
+        self.weather_step = 0;
+        self.speak_step = 0;
+        self.idle_anim_step = 0;
+        self.shiver_step = 0;
+        self.target_gaze = (gaze.0.clamp(-1.0, 1.0), gaze.1.clamp(-1.0, 1.0));
+        match reaction {
+            XoReaction::Thinking => {
+                self.thinking = true;
+                self.think_step = 0;
+                self.mood = Mood::Thinking;
+                self.sticker = None;
+                1400
+            }
+            XoReaction::LockedIn => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Focus;
+                self.sticker = (stickers && (self.next_rand() % 100) < 35).then_some(Sticker::Focus);
+                1800
+            }
+            XoReaction::Nervous => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Nervous;
+                self.idle_anim_step = 28;
+                self.shiver_step = 6;
+                self.sticker = (stickers && (self.next_rand() % 100) < 45).then_some(Sticker::Alert);
+                2200
+            }
+            XoReaction::Smug => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Wink;
+                self.sticker = (stickers && (self.next_rand() % 100) < 55).then_some(Sticker::Sparkle);
+                1800
+            }
+            XoReaction::Surprised => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Surprised;
+                self.sticker = None;
+                1500
+            }
+            XoReaction::Impressed => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Happy;
+                self.idle_anim_step = 18;
+                self.sticker = (stickers && (self.next_rand() % 100) < 40).then_some(Sticker::Sparkle);
+                1600
+            }
+            XoReaction::BotWin => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Celebrate;
+                self.idle_anim_step = 48;
+                self.target_gaze = (0.0, -0.10);
+                self.sticker = stickers.then_some(Sticker::Party);
+                3200
+            }
+            XoReaction::PlayerWin => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Sad;
+                self.idle_anim_step = 36;
+                self.target_gaze = (0.0, 0.25);
+                self.sticker = None;
+                3000
+            }
+            XoReaction::Draw => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Curious;
+                self.target_gaze = (if (self.next_rand() & 1) == 0 { -0.45 } else { 0.45 }, -0.05);
+                self.sticker = None;
+                2200
+            }
+            XoReaction::Calm => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Calm;
+                self.sticker = None;
+                if (self.next_rand() % 100) < 45 {
+                    self.start_blink(false);
+                }
+                1100
+            }
+        }
+    }
+
+    /// Applies a live Companion eye/sticker reaction during Dual Snake.
+    /// Returns `Some(reset_ms)` when a transient mood/sticker should reset later; `None` for plain gaze tracking.
+    pub fn on_snake_event(&mut self, event: crate::snake::SnakeEvent, gaze: (f32, f32), stickers: bool) -> Option<u64> {
+        use crate::snake::SnakeEvent;
+        self.asleep = false;
+        self.thinking = false;
+        self.think_step = 0;
+        self.target_gaze = (gaze.0.clamp(-1.0, 1.0), gaze.1.clamp(-1.0, 1.0));
+        match event {
+            SnakeEvent::Track => None,
+            SnakeEvent::BotDanger => {
+                self.mood = Mood::Nervous;
+                self.idle_anim_step = 28;
+                self.shiver_step = 5;
+                self.sticker = stickers.then_some(Sticker::Alert);
+                Some(1600)
+            }
+            SnakeEvent::BotAte => {
+                self.mood = Mood::Happy;
+                self.idle_anim_step = 18;
+                self.sticker = (stickers && (self.next_rand() % 100) < 60).then_some(Sticker::Sparkle);
+                Some(1350)
+            }
+            SnakeEvent::PlayerAte => {
+                self.mood = Mood::Surprised;
+                self.sticker = None;
+                Some(1100)
+            }
+            SnakeEvent::BotWin => {
+                self.mood = Mood::Celebrate;
+                self.idle_anim_step = 48;
+                self.target_gaze = (0.0, -0.10);
+                self.sticker = stickers.then_some(Sticker::Party);
+                Some(3200)
+            }
+            SnakeEvent::PlayerWin => {
+                self.mood = Mood::Sad;
+                self.idle_anim_step = 36;
+                self.target_gaze = (0.0, 0.25);
+                self.sticker = None;
+                Some(3000)
+            }
+            SnakeEvent::Draw => {
+                self.mood = Mood::Dizzy;
+                self.dizzy_step = 26;
+                self.sticker = stickers.then_some(Sticker::Dizzy);
+                Some(2200)
+            }
         }
     }
 

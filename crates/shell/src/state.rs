@@ -181,6 +181,14 @@ impl Page {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompanionMode {
+    #[default]
+    Chat,
+    Xo,
+    Snake,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
     Stash,
@@ -344,6 +352,15 @@ pub enum Act {
     CompanionAppChoice(smooth_core::agent::AppChoice),
     CompanionOllamaRefresh,
     CompanionPickModel(String),
+    CompanionMode(CompanionMode),
+    CompanionGameXo,
+    CompanionGameSnake,
+    CompanionXoPlay(usize),
+    CompanionXoNew,
+    CompanionXoResetScore,
+    CompanionSnakeToggle,
+    CompanionSnakeNew,
+    CompanionSnakeResetScore,
     CopyText,
     RecordVideo,
     OpenEmoji,
@@ -861,6 +878,9 @@ pub struct State {
     pub settings_at: (f32, f32),
     /// Living AI companion animation state and conversation history.
     pub companion: smooth_core::companion::Companion,
+    pub companion_mode: CompanionMode,
+    pub xo: smooth_core::xo::XoGame,
+    pub snake: smooth_core::snake::SnakeGame,
     pub chat: Vec<smooth_core::ai_chat::ChatMessage>,
     pub chat_busy: bool,
     pub chat_streaming: bool,
@@ -1059,6 +1079,9 @@ impl State {
             installed: false,
             settings_at: (0.0, 0.0),
             companion: Default::default(),
+            companion_mode: CompanionMode::Chat,
+            xo: Default::default(),
+            snake: Default::default(),
             chat: vec![],
             chat_busy: false,
             chat_streaming: false,

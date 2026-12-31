@@ -152,6 +152,10 @@ pub enum Tick {
     CompanionReset,
     /// Long-press timer on the companion island to pick it up for dragging.
     CompanionHold,
+    /// One-shot thinking delay before the companion plays its XO move (0% CPU when idle).
+    CompanionXo,
+    /// ~8 FPS tick for Dual Snake ONLY while actively playing (stops automatically on pause/close/fullscreen).
+    CompanionSnake,
     /// Hide the transient percentage hint inside Quick Settings sliders after adjusting stops.
     SliderHint,
 }
@@ -182,6 +186,8 @@ const STASH: &str = "stash.json";
 const SCREEN: &str = "screen.json";
 const HABITS: &str = "habits.json";
 const CHAT: &str = "chat.json";
+const XO: &str = "xo.json";
+const SNAKE: &str = "snake.json";
 
 /// Where the agents of a program come from.
 #[derive(Default)]
@@ -205,6 +211,8 @@ pub struct Unsaved {
     pub screen: bool,
     pub habits: bool,
     pub chat: bool,
+    pub xo: bool,
+    pub snake: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -474,6 +482,8 @@ impl App {
         if st.cfg.companion.save_history {
             st.chat = store::load(&file(CHAT));
         }
+        st.xo = smooth_core::xo::XoGame::with_score(store::load(&file(XO))).with_seed((st.now as u32) ^ 0x5A3C_91E7);
+        st.snake = smooth_core::snake::SnakeGame::with_score(store::load(&file(SNAKE))).with_seed((st.now as u32) ^ 0x3D71_A2B5);
         st.nearby_sharing = util::nearby_sharing();
         st.contrast = util::contrast();
         st.battery = power::battery();
@@ -1221,6 +1231,8 @@ impl App {
             Tick::CompanionPulse => self.companion_pulse(),
             Tick::CompanionReset => self.companion_reset(),
             Tick::CompanionHold => self.companion_hold(),
+            Tick::CompanionXo => self.companion_xo_bot_move(),
+            Tick::CompanionSnake => self.companion_snake_tick(),
             Tick::SliderHint => {
                 let now = Instant::now();
                 if self.st.volume_hint.is_some_and(|t| t <= now) {
@@ -2706,6 +2718,7 @@ impl App {
         if changed {
             self.game = game;
             if game {
+                self.companion_snake_pause();
                 self.close(false);
                 self.take_keys();
             } else {
@@ -3067,8 +3080,16 @@ impl App {
                 }
             }
             What::Companion => {
-                if !self.st.cfg.companion.floating {
+                if !self.st.cfg.companion.floating && self.st.companion_mode == CompanionMode::Chat {
                     self.set_field(Some(Field::Companion));
+                }
+                if self.st.companion_mode == CompanionMode::Xo {
+                    let ar = self.xo_prefers_arabic();
+                    let ctx = self.xo_mood_ctx();
+                    self.st.xo.ensure_greeting(ctx, ar);
+                } else if self.st.companion_mode == CompanionMode::Snake {
+                    let ar = self.xo_prefers_arabic();
+                    self.st.snake.ensure_greeting(ar);
                 }
                 self.reveal = true;
                 if self.st.cfg.companion.provider == smooth_core::config::CompanionProvider::Ollama && self.st.ollama_models.is_empty() {
@@ -3129,6 +3150,14 @@ impl App {
         match p.what {
             What::Switcher => self.clear_switch(),
             What::Start => self.theirs.closed(),
+            What::Companion => {
+                self.cancel(Tick::CompanionXo);
+                self.companion_snake_pause();
+                if self.st.xo.bot_thinking {
+                    self.st.xo.bot_thinking = false;
+                    self.st.companion.thinking = false;
+                }
+            }
             _ => {}
         }
         self.commit_field();
@@ -4312,6 +4341,8 @@ impl App {
         let mut cleared = false;
         let mut launch_app: Option<String> = None;
         let mut open_url: Option<String> = None;
+        let mut open_xo = false;
+        let mut open_snake = false;
         for act in reply.actions {
             match act {
                 AgentAction::BarEdge(edge) => self.set(move |c| c.bar.edge = edge),
@@ -4399,6 +4430,8 @@ impl App {
                         c.companion.floating = true;
                     }
                 }),
+                AgentAction::PlayXo => open_xo = true,
+                AgentAction::PlaySnake => open_snake = true,
                 AgentAction::ClearChat => {
                     self.companion_clear();
                     cleared = true;
@@ -4435,7 +4468,11 @@ impl App {
         self.dirty |= topic::COMPANION | topic::VIEW;
 
         // Launch the app/tool AFTER recording the reply so the confirmation persists cleanly in chat.
-        if let Some(id) = launch_app {
+        if open_snake {
+            self.companion_open_snake();
+        } else if open_xo {
+            self.companion_open_xo();
+        } else if let Some(id) = launch_app {
             self.launch(id, false);
         } else if let Some(url) = open_url {
             self.act(Act::Url(url), at);
@@ -4612,6 +4649,258 @@ impl App {
         self.st.companion.speak_step = 0;
         self.st.companion.idle_anim_step = 0;
         self.companion_reset();
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    fn xo_day(&self) -> u32 {
+        let d = self.st.today();
+        (d.y.max(0) as u32) * 10_000 + (d.m as u32) * 100 + (d.d as u32)
+    }
+
+    fn xo_prefers_arabic(&self) -> bool {
+        smooth_core::i18n::language_code() == "ar" || self.st.agent_memory.last_ar
+    }
+
+    fn xo_mood_ctx(&self) -> smooth_core::xo::XoMoodCtx {
+        smooth_core::xo::XoMoodCtx { late_night: self.st.companion.late_night }
+    }
+
+    fn companion_apply_xo_turn(&mut self, turn: smooth_core::xo::XoTurn) {
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_xo_reaction(turn.reaction, turn.gaze, self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            let anim_ms = if turn.think_delay_ms.is_some() { 95 } else { 45 };
+            self.after(Tick::CompanionAnim, anim_ms);
+            if turn.think_delay_ms.is_none() {
+                self.later(Tick::CompanionReset, reset_ms);
+            } else {
+                self.cancel(Tick::CompanionReset);
+            }
+        }
+        if let Some(delay) = turn.think_delay_ms {
+            self.later(Tick::CompanionXo, delay);
+        } else {
+            self.cancel(Tick::CompanionXo);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_set_mode(&mut self, mode: CompanionMode) {
+        if self.st.companion_mode == mode {
+            return;
+        }
+        self.cancel(Tick::CompanionXo);
+        self.companion_snake_pause();
+        if self.st.xo.bot_thinking {
+            self.st.xo.bot_thinking = false;
+            self.st.companion.thinking = false;
+        }
+        self.st.companion_mode = mode;
+        match mode {
+            CompanionMode::Xo => {
+                self.set_field(None);
+                self.set_hud_type_mode(false);
+                let ar = self.xo_prefers_arabic();
+                let ctx = self.xo_mood_ctx();
+                self.st.xo.ensure_greeting(ctx, ar);
+            }
+            CompanionMode::Snake => {
+                self.set_field(None);
+                self.set_hud_type_mode(false);
+                let ar = self.xo_prefers_arabic();
+                self.st.snake.ensure_greeting(ar);
+            }
+            CompanionMode::Chat => {
+                if !self.st.cfg.companion.floating {
+                    self.set_field(Some(Field::Companion));
+                }
+                self.reveal = true;
+            }
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_open_xo(&mut self) {
+        let ar = self.xo_prefers_arabic();
+        let ctx = self.xo_mood_ctx();
+        self.st.xo.ensure_greeting(ctx, ar);
+        self.st.companion_mode = CompanionMode::Xo;
+        self.set_field(None);
+        self.set_hud_type_mode(false);
+        if self.panel() != Some(&What::Companion) {
+            self.open(What::Companion, Some(self.st.main), None);
+        }
+        if self.st.cfg.companion.reactions {
+            let react = if self.st.xo.attitude == smooth_core::xo::RobotAttitude::FiredUp { smooth_core::xo::XoReaction::LockedIn } else { smooth_core::xo::XoReaction::Impressed };
+            let reset_ms = self.st.companion.on_xo_reaction(react, (0.0, 0.20), self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_xo_play(&mut self, idx: usize) {
+        let day = self.xo_day();
+        let ar = self.xo_prefers_arabic();
+        let ctx = self.xo_mood_ctx();
+        let Some(turn) = self.st.xo.play_player(idx, day, ctx, ar) else { return };
+        if self.st.xo.outcome != smooth_core::xo::Outcome::Ongoing {
+            self.unsaved.xo = true;
+            self.after(Tick::Save, 500);
+        }
+        self.companion_apply_xo_turn(turn);
+    }
+
+    pub fn companion_xo_bot_move(&mut self) {
+        if self.panel() != Some(&What::Companion) || self.st.companion_mode != CompanionMode::Xo {
+            self.st.xo.bot_thinking = false;
+            self.st.companion.thinking = false;
+            return;
+        }
+        let day = self.xo_day();
+        let ar = self.xo_prefers_arabic();
+        let ctx = self.xo_mood_ctx();
+        let Some(turn) = self.st.xo.play_bot(day, ctx, ar) else { return };
+        if self.st.xo.outcome != smooth_core::xo::Outcome::Ongoing {
+            self.unsaved.xo = true;
+            self.after(Tick::Save, 500);
+        }
+        self.companion_apply_xo_turn(turn);
+    }
+
+    pub fn companion_xo_new(&mut self) {
+        self.cancel(Tick::CompanionXo);
+        let ar = self.xo_prefers_arabic();
+        let ctx = self.xo_mood_ctx();
+        if let Some(turn) = self.st.xo.new_round(ctx, ar) {
+            self.companion_apply_xo_turn(turn);
+            return;
+        }
+        if self.st.cfg.companion.reactions {
+            let react = if self.st.xo.attitude == smooth_core::xo::RobotAttitude::FiredUp { smooth_core::xo::XoReaction::LockedIn } else { smooth_core::xo::XoReaction::Calm };
+            let reset_ms = self.st.companion.on_xo_reaction(react, (0.0, 0.15), self.st.cfg.companion.stickers);
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_xo_reset_score(&mut self) {
+        self.cancel(Tick::CompanionXo);
+        let ar = self.xo_prefers_arabic();
+        let ctx = self.xo_mood_ctx();
+        self.st.xo.reset_score(ctx, ar);
+        self.unsaved.xo = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    fn sync_snake_capture(&mut self) {
+        let active = self.panel() == Some(&What::Companion) && self.st.companion_mode == CompanionMode::Snake && self.st.snake.is_playing() && !self.game;
+        keys::COMPANION_GAME.store(active, Relaxed);
+        if active {
+            self.later(Tick::CompanionSnake, smooth_core::snake::TICK_MS);
+        } else {
+            self.cancel(Tick::CompanionSnake);
+        }
+    }
+
+    pub fn companion_open_snake(&mut self) {
+        self.cancel(Tick::CompanionXo);
+        if self.st.xo.bot_thinking {
+            self.st.xo.bot_thinking = false;
+            self.st.companion.thinking = false;
+        }
+        let ar = self.xo_prefers_arabic();
+        self.st.snake.ensure_greeting(ar);
+        self.st.companion_mode = CompanionMode::Snake;
+        self.set_field(None);
+        self.set_hud_type_mode(false);
+        if self.panel() != Some(&What::Companion) {
+            self.open(What::Companion, Some(self.st.main), None);
+        }
+        self.sync_snake_capture();
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_snake_toggle(&mut self) {
+        let ar = self.xo_prefers_arabic();
+        if self.st.snake.is_playing() {
+            self.st.snake.pause(ar);
+        } else {
+            self.st.snake.start_or_resume(ar);
+            if self.st.cfg.companion.reactions {
+                let gaze = smooth_core::snake::grid_gaze(self.st.snake.bot.head());
+                self.st.companion.look_at(gaze.0, gaze.1);
+                self.after(Tick::CompanionAnim, 45);
+            }
+        }
+        self.sync_snake_capture();
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_snake_new(&mut self) {
+        let ar = self.xo_prefers_arabic();
+        self.st.snake.new_round(ar);
+        self.sync_snake_capture();
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_snake_pause(&mut self) {
+        keys::COMPANION_GAME.store(false, Relaxed);
+        self.cancel(Tick::CompanionSnake);
+        if self.st.snake.is_playing() {
+            let ar = self.xo_prefers_arabic();
+            self.st.snake.pause(ar);
+            self.dirty |= topic::COMPANION | topic::VIEW;
+        }
+    }
+
+    pub fn companion_snake_steer(&mut self, dir: smooth_core::snake::Dir) {
+        if self.panel() == Some(&What::Companion) && self.st.companion_mode == CompanionMode::Snake && self.st.snake.is_playing() {
+            self.st.snake.steer(dir);
+        }
+    }
+
+    pub fn companion_snake_reset_score(&mut self) {
+        keys::COMPANION_GAME.store(false, Relaxed);
+        self.cancel(Tick::CompanionSnake);
+        let ar = self.xo_prefers_arabic();
+        self.st.snake.reset_score(ar);
+        self.unsaved.snake = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    fn companion_snake_tick(&mut self) {
+        if self.panel() != Some(&What::Companion) || self.st.companion_mode != CompanionMode::Snake || self.game || !self.st.snake.is_playing() {
+            self.companion_snake_pause();
+            return;
+        }
+        let ar = self.xo_prefers_arabic();
+        let Some(step) = self.st.snake.step(ar) else {
+            self.sync_snake_capture();
+            return;
+        };
+        if self.st.cfg.companion.reactions {
+            if let Some(reset_ms) = self.st.companion.on_snake_event(step.event, step.gaze, self.st.cfg.companion.stickers) {
+                self.companion_ensure_pulse();
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            } else {
+                // Smoothly follow the robot's snake head without spamming extra timers.
+                self.st.companion.look_at(step.gaze.0, step.gaze.1);
+                if !self.waiting(Tick::CompanionAnim) {
+                    self.after(Tick::CompanionAnim, 60);
+                }
+            }
+        }
+        if step.finished {
+            self.unsaved.snake = true;
+            self.after(Tick::Save, 500);
+        }
+        self.sync_snake_capture();
         self.dirty |= topic::COMPANION | topic::VIEW;
     }
 
@@ -5025,7 +5314,8 @@ impl App {
         let more = self.st.companion.advance_frame();
         self.dirty |= topic::COMPANION;
         if more {
-            self.after(Tick::CompanionAnim, 45);
+            let step_ms = if self.st.xo.bot_thinking { 95 } else { 45 };
+            self.after(Tick::CompanionAnim, step_ms);
         }
     }
 
@@ -5112,6 +5402,12 @@ impl App {
                 let _ = std::fs::remove_file(file(CHAT));
             }
         }
+        if u.xo {
+            ok &= to.save(file(XO), &st.xo.score).is_ok();
+        }
+        if u.snake {
+            ok &= to.save(file(SNAKE), &st.snake.score).is_ok();
+        }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
             self.unsaved = u;
@@ -5129,6 +5425,8 @@ impl App {
             Some(SCREEN) => u.screen = true,
             Some(HABITS) => u.habits = true,
             Some(CHAT) => u.chat = true,
+            Some(XO) => u.xo = true,
+            Some(SNAKE) => u.snake = true,
             _ => return,
         }
         self.after(Tick::Save, 30_000);

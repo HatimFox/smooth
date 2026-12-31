@@ -56,6 +56,10 @@ pub enum Key {
     CompanionTypePaste,
     /// Ctrl+A captured in HUD Type Mode (select all in composer).
     CompanionTypeSelectAll,
+    /// Focus-free arrow direction captured during Companion mini-games (e.g. Dual Snake).
+    CompanionGameDir(i8, i8),
+    /// Space or Escape captured during Companion mini-games to pause and release arrows.
+    CompanionGamePause,
     /// Ctrl+Win+V: the volume of each app, and where the sound goes.
     Sound,
     /// Alt+Tab pressed; true goes backwards.
@@ -94,6 +98,9 @@ pub static COMPANION: AtomicBool = AtomicBool::new(false);
 pub static COMPANION_HUD: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while Companion HUD Type Mode is active (captures typing in WH_KEYBOARD_LL without stealing focus).
 pub static COMPANION_TYPING: AtomicBool = AtomicBool::new(false);
+/// Set by the shell while an active Companion keyboard mini-game (e.g. Dual Snake) is playing.
+/// Captures ONLY arrow keys + Space/Esc without stealing window focus from the active app.
+pub static COMPANION_GAME: AtomicBool = AtomicBool::new(false);
 /// Whether anybody wants to know of `Key::Language`: 1 for another language, 2 also for another way to write the same one.
 pub static LANGUAGE: AtomicU8 = AtomicU8::new(0);
 /// Whether anybody wants to know of `Key::Lock`.
@@ -189,6 +196,7 @@ struct On {
     companion: bool,
     companion_hud: bool,
     companion_typing: bool,
+    companion_game: bool,
     switching: bool,
     /// This is the key above Tab, and Alt with it is ours. What it types depends on the keyboard.
     above_tab: bool,
@@ -462,6 +470,19 @@ impl Machine {
                 }
             }
         }
+        if on.companion_game && !self.win && !ctrl_held && !self.alt {
+            let game_key = match v {
+                VK_UP => Some(Key::CompanionGameDir(0, -1)),
+                VK_DOWN => Some(Key::CompanionGameDir(0, 1)),
+                VK_LEFT => Some(Key::CompanionGameDir(-1, 0)),
+                VK_RIGHT => Some(Key::CompanionGameDir(1, 0)),
+                VK_SPACE | VK_ESCAPE => Some(Key::CompanionGamePause),
+                _ => None,
+            };
+            if let Some(gk) = game_key {
+                return Verdict { swallow: true, mask: false, key: (down && !was).then_some(gk) };
+            }
+        }
         out
     }
 }
@@ -660,6 +681,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     companion: COMPANION.load(Relaxed),
                     companion_hud: COMPANION_HUD.load(Relaxed),
                     companion_typing: COMPANION_TYPING.load(Relaxed),
+                    companion_game: COMPANION_GAME.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                     // By its place on the keyboard.
                     above_tab: k.scanCode == 0x29 && !k.flags.contains(LLKHF_EXTENDED) && SAME_APP.load(Relaxed),
@@ -710,6 +732,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 if v.key == Some(Key::CompanionTypeEsc) || (v.key == Some(Key::CompanionTypeToggle) && on.companion_typing) {
                     COMPANION_TYPING.store(false, Relaxed);
+                }
+                if v.key == Some(Key::CompanionGamePause) {
+                    COMPANION_GAME.store(false, Relaxed);
                 }
                 // First of all: what the shell does with the key may bring a program to the front that runs as administrator,
                 // and with that in front Windows takes no keys from us.
@@ -779,6 +804,7 @@ pub fn stop() {
         }
         SWITCHING.store(false, Relaxed);
         COMPANION_TYPING.store(false, Relaxed);
+        COMPANION_GAME.store(false, Relaxed);
     }
 }
 
@@ -797,6 +823,7 @@ mod tests {
         companion: true,
         companion_hud: true,
         companion_typing: false,
+        companion_game: false,
         switching: false,
         above_tab: false,
         deaf: false,
