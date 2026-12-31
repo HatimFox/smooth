@@ -1376,7 +1376,7 @@ impl Default for Alerts {
             quiet_shared: true,
             in_pill: true,
             card: Corner::Off,
-            only_ours: false,
+            only_ours: true,
             flashing: false,
             screen: TellOn::All,
             codes: true,
@@ -1490,9 +1490,9 @@ impl Config {
                 };
             }
         }
-        // Migrate earlier fork configs that stored `[alerts] hide_windows_banners = true`.
-        if t.get("alerts").is_some_and(|a| a.get("only_ours").is_none() && a.get("hide_windows_banners").and_then(|v| v.as_bool()) == Some(true)) {
-            c.alerts.only_ours = true;
+        // Migrate earlier fork configs that stored `[alerts] hide_windows_banners`.
+        if let Some(hide) = t.get("alerts").filter(|a| a.get("only_ours").is_none()).and_then(|a| a.get("hide_windows_banners")?.as_bool()) {
+            c.alerts.only_ours = hide;
         }
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {

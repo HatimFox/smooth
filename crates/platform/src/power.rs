@@ -217,9 +217,9 @@ fn panel(set: Option<f32>) -> Option<f32> {
         r
     }
 }
-thread_local! {
-    /// The darkest and the brightest of the monitors that were asked.
-    static RANGES: std::cell::RefCell<std::collections::HashMap<isize, (u32, u32)>> = Default::default();
+fn ranges() -> &'static std::sync::Mutex<std::collections::HashMap<isize, (u32, u32)>> {
+    static RANGES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<isize, (u32, u32)>>> = std::sync::OnceLock::new();
+    RANGES.get_or_init(Default::default)
 }
 /// A monitor on a cable, through DDC/CI. Each call takes tens of milliseconds.
 fn external(id: isize, set: Option<f32>) -> Option<f32> {
@@ -233,7 +233,7 @@ fn external(id: isize, set: Option<f32>) -> Option<f32> {
         for p in &v {
             let h = p.hPhysicalMonitor;
             // While a slider is dragged there is no time to ask again. Two monitors that show the same can differ.
-            let known = RANGES.with_borrow(|r| r.get(&id).copied()).filter(|_| v.len() == 1);
+            let known = ranges().lock().ok().and_then(|r| r.get(&id).copied()).filter(|_| v.len() == 1);
             if let Some((x, (lo, hi))) = set.zip(known) {
                 if SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32) != 0 {
                     out = set;
@@ -243,7 +243,9 @@ fn external(id: isize, set: Option<f32>) -> Option<f32> {
             let (mut lo, mut now, mut hi) = (0, 0, 0);
             if GetMonitorBrightness(h, &mut lo, &mut now, &mut hi) != 0 && hi > lo {
                 out = Some((now.saturating_sub(lo)) as f32 / (hi - lo) as f32);
-                RANGES.with_borrow_mut(|r| r.insert(id, (lo, hi)));
+                if let Ok(mut r) = ranges().lock() {
+                    r.insert(id, (lo, hi));
+                }
                 if let Some(x) = set {
                     SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32);
                     out = set;
@@ -431,19 +433,29 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
                     }
                 }
             }
-            if let Some(v) = set_all {
-                let mine = own(&crate::util::monitors());
-                for s in &mut screens {
-                    if level(s.monitor, mine, Some(v)).is_some() {
-                        s.level = v;
-                    }
-                }
-            }
-            let mine = if set.is_empty() { None } else { own(&crate::util::monitors()) };
+            let mut targets: Vec<(isize, f32)> = match set_all {
+                Some(v) => screens.iter().map(|s| (s.monitor, v)).collect(),
+                None => vec![],
+            };
             for (m, v) in set {
-                if level(m, mine, Some(v)).is_some() {
-                    if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
-                        s.level = v;
+                targets.retain(|s| s.0 != m);
+                targets.push((m, v));
+            }
+            if !targets.is_empty() {
+                let mine = own(&crate::util::monitors());
+                let results: Vec<(isize, f32, bool)> = if targets.len() > 1 {
+                    std::thread::scope(|s| {
+                        let jobs: Vec<_> = targets.iter().map(|&(m, v)| s.spawn(move || (m, v, level(m, mine, Some(v)).is_some()))).collect();
+                        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+                    })
+                } else {
+                    targets.into_iter().map(|(m, v)| (m, v, level(m, mine, Some(v)).is_some())).collect()
+                };
+                for (m, v, ok) in results {
+                    if ok {
+                        if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
+                            s.level = v;
+                        }
                     }
                 }
             }
@@ -451,17 +463,33 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
                 let all = crate::util::monitors();
                 let mine = own(&all);
                 let labels = crate::util::monitor_names();
-                screens = all
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| {
-                        level(m.id, mine, None).map(|level| {
-                            let label = labels.get(&m.name).map(|n| n.label.trim()).filter(|s| !s.is_empty());
-                            let name = label.map(str::to_string).unwrap_or_else(|| format!("Display {}", i + 1));
-                            Screen { monitor: m.id, name, level }
-                        })
+                let found: Vec<_> = if all.len() > 1 {
+                    std::thread::scope(|s| {
+                        let jobs: Vec<_> = all
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                let id = m.id;
+                                let label = labels.get(&m.name).map(|n| n.label.trim()).filter(|s| !s.is_empty());
+                                let name = label.map(str::to_string).unwrap_or_else(|| format!("Display {}", i + 1));
+                                s.spawn(move || level(id, mine, None).map(|level| Screen { monitor: id, name, level }))
+                            })
+                            .collect();
+                        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
                     })
-                    .collect();
+                } else {
+                    all.iter()
+                        .enumerate()
+                        .filter_map(|(i, m)| {
+                            level(m.id, mine, None).map(|level| {
+                                let label = labels.get(&m.name).map(|n| n.label.trim()).filter(|s| !s.is_empty());
+                                let name = label.map(str::to_string).unwrap_or_else(|| format!("Display {}", i + 1));
+                                Screen { monitor: m.id, name, level }
+                            })
+                        })
+                        .collect()
+                };
+                screens = found;
                 post(screens.clone());
             }
         }

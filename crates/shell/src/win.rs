@@ -658,6 +658,10 @@ pub fn release_cursor() {
         }
     }
 }
+/// Whether any physical mouse button is currently pressed anywhere on the desktop.
+pub fn any_mouse_down() -> bool {
+    unsafe { [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) }
+}
 /// Take the keyboard.
 pub fn focus(h: isize) {
     unsafe {

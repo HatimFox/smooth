@@ -115,6 +115,8 @@ fn run(trial: bool) {
         panicked()
     }));
     if let Err(e) = app::start(how) {
+        let text = format!("{} {}\nstartup error: {e}\n", smooth_core::APP, env!("CARGO_PKG_VERSION"));
+        let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
         taskbar::give_back(PATIENCE);
         install::failed(&e);
         std::process::exit(1);
