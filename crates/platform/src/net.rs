@@ -79,10 +79,6 @@ pub struct Net {
     pub joining: Option<String>,
     /// The network that could not be joined last time.
     pub failed: Option<String>,
-    /// Live radio metrics of the connected Wi-Fi network, when available.
-    pub band: Option<&'static str>,
-    pub channel: Option<u16>,
-    pub link_kbps: Option<u32>,
     pub devices: Vec<Bluetooth>,
     /// What they have not done yet, or not at all.
     pub asked: Vec<Asked>,
@@ -318,50 +314,6 @@ impl Wlan {
             ok |= r == 0;
         }
         ok
-    }
-    fn connection_metrics(&self) -> (Option<&'static str>, Option<u16>, Option<u32>) {
-        unsafe {
-            let (mut size, mut data) = (0u32, std::ptr::null_mut());
-            if WlanQueryInterface(self.handle, &self.interface, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None) != 0 || data.is_null() {
-                return (None, None, None);
-            }
-            let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
-            let connected = attrs.isState == wlan_interface_state_connected;
-            let assoc = attrs.wlanAssociationAttributes;
-            let secure = attrs.wlanSecurityAttributes.bSecurityEnabled.as_bool();
-            WlanFreeMemory(data);
-            if !connected {
-                return (None, None, None);
-            }
-            let link_kbps = assoc.ulRxRate.max(assoc.ulTxRate);
-            let link_kbps = (link_kbps > 0).then_some(link_kbps);
-
-            let mut band = None;
-            let mut channel = None;
-            let mut bss_ptr = std::ptr::null_mut();
-            if WlanGetNetworkBssList(self.handle, &self.interface, Some(&assoc.dot11Ssid), dot11_BSS_type_any, secure, None, &mut bss_ptr) == 0 && !bss_ptr.is_null() {
-                let entries = std::slice::from_raw_parts((*bss_ptr).wlanBssEntries.as_ptr(), (*bss_ptr).dwNumberOfItems as usize);
-                if let Some(hit) = entries.iter().find(|e| e.dot11Bssid == assoc.dot11Bssid).or_else(|| entries.first()) {
-                    if let Some((ch, b)) = smooth_core::net::channel_and_band(hit.ulChCenterFrequency) {
-                        channel = Some(ch);
-                        band = Some(b);
-                    }
-                }
-                WlanFreeMemory(bss_ptr as _);
-            }
-            if channel.is_none() {
-                let (mut ch_size, mut ch_data) = (0u32, std::ptr::null_mut());
-                if WlanQueryInterface(self.handle, &self.interface, wlan_intf_opcode_channel_number, None, &mut ch_size, &mut ch_data, None) == 0 && !ch_data.is_null() {
-                    let ch = *(ch_data as *const u32);
-                    WlanFreeMemory(ch_data);
-                    if ch > 0 && ch <= 233 {
-                        channel = Some(ch as u16);
-                        band = Some(if ch <= 14 { "2.4 GHz" } else { "5 GHz" });
-                    }
-                }
-            }
-            (band, channel, link_kbps)
-        }
     }
     fn entries(&self) -> std::result::Result<Vec<Entry>, u32> {
         unsafe {
@@ -683,7 +635,6 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                     net.networks.clear();
                     net.joining = None;
                     net.failed = None;
-                    (net.band, net.channel, net.link_kbps) = (None, None, None);
                 }
                 Cmd::WifiPower(on) => {
                     if !Wlan::open(selected).is_some_and(|w| w.set_radio(on)) {
@@ -816,12 +767,10 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                     selected = Some(id);
                 }
                 net.wifi = w.adapters.iter().find(|a| a.id == id).map(|a| a.radio_on);
-                (net.band, net.channel, net.link_kbps) = w.connection_metrics();
             } else {
                 net.adapters.clear();
                 net.adapter = None;
                 net.wifi = on(RadioKind::WiFi);
-                (net.band, net.channel, net.link_kbps) = (None, None, None);
             }
             net.flight = flight && net.airplane == Some(true) || crate::util::reg_u32(HKEY_LOCAL_MACHINE, AIRPLANE, "") == Some(1);
             if watch.hotspot {
@@ -834,7 +783,6 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                 pending = None;
                 net.networks.clear();
                 net.joining = None;
-                (net.band, net.channel, net.link_kbps) = (None, None, None);
             } else if scan && pending.is_none() {
                 if let Some(w) = wlan {
                     w.read(&mut net, &mut seen);

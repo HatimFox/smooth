@@ -708,24 +708,6 @@ fn click(st: &State, w: &Wifi) -> Option<Act> {
     }
 }
 
-fn connected_wifi_subtitle(st: &State, w: &Wifi) -> String {
-    let mut parts: Vec<String> = vec![tr("Connected").to_string()];
-    let sec = w.security.label();
-    if !sec.is_empty() {
-        parts.push(sec.to_string());
-    }
-    if let Some(band) = st.net.band {
-        parts.push(band.to_string());
-    }
-    if let Some(ch) = st.net.channel {
-        parts.push(format!("Ch {ch}"));
-    }
-    if let Some(speed) = st.net.link_kbps.and_then(smooth_core::net::format_link_speed) {
-        parts.push(speed);
-    }
-    parts.join(" · ")
-}
-
 /// What a click on the tile does: with a single VPN there is nothing to choose.
 fn dial(st: &State) -> Act {
     let all = &st.net.vpns;
@@ -838,18 +820,13 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 r.cut_left(12.0);
                 if w.secure {
                     ui.p.icon(g::LOCK, r.cut_right(18.0), 11.0, c.faint);
-                    let sec = w.security.label();
-                    if !w.connected && !sec.is_empty() {
-                        let sw = ui.p.measure(sec, 10.5, 400).ceil() + 6.0;
-                        ui.right(sec, r.cut_right(sw), 10.5, 400, c.faint);
-                    }
                 }
                 if joining {
                     ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
                     ui.text(tr("Connecting…"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
                 } else if w.connected {
                     ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                    ui.text(&connected_wifi_subtitle(st, w), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                    ui.text(tr("Connected"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
                 } else if st.net.failed.as_deref() == Some(&w.ssid) {
                     ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 400, c.text);
                     ui.text(tr("Could not connect"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.warn);
