@@ -156,6 +156,12 @@ pub enum Tick {
     CompanionXo,
     /// ~8 FPS tick for Dual Snake ONLY while actively playing (stops automatically on pause/close/fullscreen).
     CompanionSnake,
+    /// One-shot thinking delay before the companion plays its 8×8 Dama move (0% CPU when idle).
+    CompanionDama,
+    /// One-shot thinking delay before the companion plays its 8×8 Chess move (0% CPU when idle).
+    CompanionChess,
+    /// One-shot thinking delay before the companion rolls or moves in Moroccan Parchís (0% CPU when idle).
+    CompanionParchis,
     /// Hide the transient percentage hint inside Quick Settings sliders after adjusting stops.
     SliderHint,
 }
@@ -188,6 +194,9 @@ const HABITS: &str = "habits.json";
 const CHAT: &str = "chat.json";
 const XO: &str = "xo.json";
 const SNAKE: &str = "snake.json";
+const DAMA: &str = "dama.json";
+const CHESS: &str = "chess.json";
+const PARCHIS: &str = "parchis.json";
 
 /// Where the agents of a program come from.
 #[derive(Default)]
@@ -213,6 +222,9 @@ pub struct Unsaved {
     pub chat: bool,
     pub xo: bool,
     pub snake: bool,
+    pub dama: bool,
+    pub chess: bool,
+    pub parchis: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -484,6 +496,9 @@ impl App {
         }
         st.xo = smooth_core::xo::XoGame::with_score(store::load(&file(XO))).with_seed((st.now as u32) ^ 0x5A3C_91E7);
         st.snake = smooth_core::snake::SnakeGame::with_score(store::load(&file(SNAKE))).with_seed((st.now as u32) ^ 0x3D71_A2B5);
+        st.dama = smooth_core::dama::DamaGame::with_score(store::load(&file(DAMA))).with_seed((st.now as u32) ^ 0x8F2B_419D);
+        st.chess = smooth_core::chess::ChessGame::with_score(store::load(&file(CHESS))).with_seed((st.now as u32) ^ 0xC4E5_192F);
+        st.parchis = smooth_core::parchis::ParchisGame::with_score(store::load(&file(PARCHIS))).with_seed((st.now as u32) ^ 0x5A8C_713B);
         st.nearby_sharing = util::nearby_sharing();
         st.contrast = util::contrast();
         st.battery = power::battery();
@@ -1233,6 +1248,9 @@ impl App {
             Tick::CompanionHold => self.companion_hold(),
             Tick::CompanionXo => self.companion_xo_bot_move(),
             Tick::CompanionSnake => self.companion_snake_tick(),
+            Tick::CompanionDama => self.companion_dama_bot_move(),
+            Tick::CompanionChess => self.companion_chess_bot_move(),
+            Tick::CompanionParchis => self.companion_parchis_bot_step(),
             Tick::SliderHint => {
                 let now = Instant::now();
                 if self.st.volume_hint.is_some_and(|t| t <= now) {
@@ -3090,8 +3108,27 @@ impl App {
                 } else if self.st.companion_mode == CompanionMode::Snake {
                     let ar = self.xo_prefers_arabic();
                     self.st.snake.ensure_greeting(ar);
+                } else if self.st.companion_mode == CompanionMode::Dama {
+                    let ar = self.xo_prefers_arabic();
+                    self.st.dama.ensure_greeting(ar);
+                } else if self.st.companion_mode == CompanionMode::Chess {
+                    let ar = self.xo_prefers_arabic();
+                    if let Some(turn) = self.st.chess.resume_bot_turn(ar) {
+                        self.companion_apply_chess_turn(turn);
+                    } else {
+                        self.st.chess.ensure_greeting(ar);
+                    }
+                } else if self.st.companion_mode == CompanionMode::Parchis {
+                    let ar = self.xo_prefers_arabic();
+                    if let Some(turn) = self.st.parchis.resume_bot_turn(ar) {
+                        self.companion_apply_parchis_turn(turn);
+                    } else {
+                        self.st.parchis.ensure_greeting(ar);
+                    }
                 }
-                self.reveal = true;
+                if self.st.companion_mode == CompanionMode::Chat {
+                    self.reveal = true;
+                }
                 if self.st.cfg.companion.provider == smooth_core::config::CompanionProvider::Ollama && self.st.ollama_models.is_empty() {
                     jobs::ollama_models(&self.link, &self.st.cfg.companion);
                 }
@@ -3152,9 +3189,15 @@ impl App {
             What::Start => self.theirs.closed(),
             What::Companion => {
                 self.cancel(Tick::CompanionXo);
+                self.cancel(Tick::CompanionDama);
+                self.cancel(Tick::CompanionChess);
+                self.cancel(Tick::CompanionParchis);
                 self.companion_snake_pause();
-                if self.st.xo.bot_thinking {
+                if self.st.xo.bot_thinking || self.st.dama.bot_thinking || self.st.chess.bot_thinking || self.st.parchis.bot_thinking {
                     self.st.xo.bot_thinking = false;
+                    self.st.dama.bot_thinking = false;
+                    self.st.chess.bot_thinking = false;
+                    self.st.parchis.bot_thinking = false;
                     self.st.companion.thinking = false;
                 }
             }
@@ -4343,6 +4386,9 @@ impl App {
         let mut open_url: Option<String> = None;
         let mut open_xo = false;
         let mut open_snake = false;
+        let mut open_dama = false;
+        let mut open_chess = false;
+        let mut open_parchis = false;
         for act in reply.actions {
             match act {
                 AgentAction::BarEdge(edge) => self.set(move |c| c.bar.edge = edge),
@@ -4432,6 +4478,9 @@ impl App {
                 }),
                 AgentAction::PlayXo => open_xo = true,
                 AgentAction::PlaySnake => open_snake = true,
+                AgentAction::PlayDama => open_dama = true,
+                AgentAction::PlayChess => open_chess = true,
+                AgentAction::PlayParchis => open_parchis = true,
                 AgentAction::ClearChat => {
                     self.companion_clear();
                     cleared = true;
@@ -4468,7 +4517,13 @@ impl App {
         self.dirty |= topic::COMPANION | topic::VIEW;
 
         // Launch the app/tool AFTER recording the reply so the confirmation persists cleanly in chat.
-        if open_snake {
+        if open_parchis {
+            self.companion_open_parchis();
+        } else if open_chess {
+            self.companion_open_chess();
+        } else if open_dama {
+            self.companion_open_dama();
+        } else if open_snake {
             self.companion_open_snake();
         } else if open_xo {
             self.companion_open_xo();
@@ -4690,13 +4745,23 @@ impl App {
             return;
         }
         self.cancel(Tick::CompanionXo);
+        self.cancel(Tick::CompanionDama);
+        self.cancel(Tick::CompanionChess);
+        self.cancel(Tick::CompanionParchis);
         self.companion_snake_pause();
-        if self.st.xo.bot_thinking {
+        if self.st.xo.bot_thinking || self.st.dama.bot_thinking || self.st.chess.bot_thinking || self.st.parchis.bot_thinking {
             self.st.xo.bot_thinking = false;
+            self.st.dama.bot_thinking = false;
+            self.st.chess.bot_thinking = false;
+            self.st.parchis.bot_thinking = false;
             self.st.companion.thinking = false;
         }
         self.st.companion_mode = mode;
         match mode {
+            CompanionMode::Games => {
+                self.set_field(None);
+                self.set_hud_type_mode(false);
+            }
             CompanionMode::Xo => {
                 self.set_field(None);
                 self.set_hud_type_mode(false);
@@ -4710,12 +4775,66 @@ impl App {
                 let ar = self.xo_prefers_arabic();
                 self.st.snake.ensure_greeting(ar);
             }
+            CompanionMode::Dama => {
+                self.set_field(None);
+                self.set_hud_type_mode(false);
+                let ar = self.xo_prefers_arabic();
+                self.st.dama.ensure_greeting(ar);
+            }
+            CompanionMode::Chess => {
+                self.set_field(None);
+                self.set_hud_type_mode(false);
+                let ar = self.xo_prefers_arabic();
+                if let Some(turn) = self.st.chess.resume_bot_turn(ar) {
+                    self.companion_apply_chess_turn(turn);
+                    return;
+                }
+                self.st.chess.ensure_greeting(ar);
+            }
+            CompanionMode::Parchis => {
+                self.set_field(None);
+                self.set_hud_type_mode(false);
+                let ar = self.xo_prefers_arabic();
+                if let Some(turn) = self.st.parchis.resume_bot_turn(ar) {
+                    self.companion_apply_parchis_turn(turn);
+                    return;
+                }
+                self.st.parchis.ensure_greeting(ar);
+            }
             CompanionMode::Chat => {
                 if !self.st.cfg.companion.floating {
                     self.set_field(Some(Field::Companion));
                 }
                 self.reveal = true;
             }
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_open_games(&mut self) {
+        self.cancel(Tick::CompanionXo);
+        self.cancel(Tick::CompanionDama);
+        self.cancel(Tick::CompanionChess);
+        self.cancel(Tick::CompanionParchis);
+        self.companion_snake_pause();
+        if self.st.xo.bot_thinking || self.st.dama.bot_thinking || self.st.chess.bot_thinking || self.st.parchis.bot_thinking {
+            self.st.xo.bot_thinking = false;
+            self.st.dama.bot_thinking = false;
+            self.st.chess.bot_thinking = false;
+            self.st.parchis.bot_thinking = false;
+            self.st.companion.thinking = false;
+        }
+        self.st.companion_mode = CompanionMode::Games;
+        self.set_field(None);
+        self.set_hud_type_mode(false);
+        if self.panel() != Some(&What::Companion) {
+            self.open(What::Companion, Some(self.st.main), None);
+        }
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_xo_reaction(smooth_core::xo::XoReaction::Impressed, (0.0, 0.16), self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
         }
         self.dirty |= topic::COMPANION | topic::VIEW;
     }
@@ -4901,6 +5020,304 @@ impl App {
             self.after(Tick::Save, 500);
         }
         self.sync_snake_capture();
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    fn companion_apply_dama_turn(&mut self, turn: smooth_core::dama::DamaTurn) {
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_dama_reaction(turn.reaction, turn.gaze, self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            let anim_ms = if turn.think_delay_ms.is_some() { 95 } else { 45 };
+            self.after(Tick::CompanionAnim, anim_ms);
+            if turn.think_delay_ms.is_none() {
+                self.later(Tick::CompanionReset, reset_ms);
+            } else {
+                self.cancel(Tick::CompanionReset);
+            }
+        }
+        if let Some(delay) = turn.think_delay_ms {
+            self.later(Tick::CompanionDama, delay);
+        } else {
+            self.cancel(Tick::CompanionDama);
+        }
+        if turn.finished {
+            self.unsaved.dama = true;
+            self.after(Tick::Save, 500);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_open_dama(&mut self) {
+        self.cancel(Tick::CompanionXo);
+        self.companion_snake_pause();
+        if self.st.xo.bot_thinking {
+            self.st.xo.bot_thinking = false;
+            self.st.companion.thinking = false;
+        }
+        let ar = self.xo_prefers_arabic();
+        self.st.dama.ensure_greeting(ar);
+        self.st.companion_mode = CompanionMode::Dama;
+        self.set_field(None);
+        self.set_hud_type_mode(false);
+        if self.panel() != Some(&What::Companion) {
+            self.open(What::Companion, Some(self.st.main), None);
+        }
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_dama_reaction(smooth_core::dama::DamaReaction::Impressed, (0.0, 0.20), self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_dama_click(&mut self, sq: usize) {
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.dama.click_square(sq, ar) {
+            self.companion_apply_dama_turn(turn);
+        } else {
+            self.dirty |= topic::COMPANION | topic::VIEW;
+        }
+    }
+
+    pub fn companion_dama_bot_move(&mut self) {
+        if self.panel() != Some(&What::Companion) || self.st.companion_mode != CompanionMode::Dama {
+            self.st.dama.bot_thinking = false;
+            self.st.companion.thinking = false;
+            return;
+        }
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.dama.play_bot(ar) {
+            self.companion_apply_dama_turn(turn);
+        }
+    }
+
+    pub fn companion_dama_new(&mut self) {
+        self.cancel(Tick::CompanionDama);
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.dama.new_round(ar) {
+            self.companion_apply_dama_turn(turn);
+            return;
+        }
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_dama_reaction(smooth_core::dama::DamaReaction::Calm, (0.0, 0.15), false);
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_dama_reset_score(&mut self) {
+        self.cancel(Tick::CompanionDama);
+        let ar = self.xo_prefers_arabic();
+        self.st.dama.reset_score(ar);
+        self.unsaved.dama = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    fn companion_apply_chess_turn(&mut self, turn: smooth_core::chess::ChessTurn) {
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_chess_reaction(turn.reaction, turn.gaze, self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            let anim_ms = if turn.think_delay_ms.is_some() { 95 } else { 45 };
+            self.after(Tick::CompanionAnim, anim_ms);
+            if turn.think_delay_ms.is_none() {
+                self.later(Tick::CompanionReset, reset_ms);
+            } else {
+                self.cancel(Tick::CompanionReset);
+            }
+        }
+        if let Some(delay) = turn.think_delay_ms {
+            self.later(Tick::CompanionChess, delay);
+        } else {
+            self.cancel(Tick::CompanionChess);
+        }
+        if turn.finished {
+            self.unsaved.chess = true;
+            self.after(Tick::Save, 500);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_open_chess(&mut self) {
+        self.cancel(Tick::CompanionXo);
+        self.cancel(Tick::CompanionDama);
+        self.companion_snake_pause();
+        if self.st.xo.bot_thinking || self.st.dama.bot_thinking {
+            self.st.xo.bot_thinking = false;
+            self.st.dama.bot_thinking = false;
+            self.st.companion.thinking = false;
+        }
+        let ar = self.xo_prefers_arabic();
+        self.st.chess.ensure_greeting(ar);
+        self.st.companion_mode = CompanionMode::Chess;
+        self.set_field(None);
+        self.set_hud_type_mode(false);
+        if self.panel() != Some(&What::Companion) {
+            self.open(What::Companion, Some(self.st.main), None);
+        }
+        if let Some(turn) = self.st.chess.resume_bot_turn(ar) {
+            self.companion_apply_chess_turn(turn);
+            return;
+        }
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_chess_reaction(smooth_core::chess::ChessReaction::Impressed, (0.0, 0.20), self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_chess_click(&mut self, sq: usize) {
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.chess.click_square(sq, ar) {
+            self.companion_apply_chess_turn(turn);
+        } else {
+            self.dirty |= topic::COMPANION | topic::VIEW;
+        }
+    }
+
+    pub fn companion_chess_bot_move(&mut self) {
+        if self.panel() != Some(&What::Companion) || self.st.companion_mode != CompanionMode::Chess {
+            self.st.chess.bot_thinking = false;
+            self.st.companion.thinking = false;
+            return;
+        }
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.chess.play_bot(ar) {
+            self.companion_apply_chess_turn(turn);
+        }
+    }
+
+    pub fn companion_chess_new(&mut self) {
+        self.cancel(Tick::CompanionChess);
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.chess.new_round(ar) {
+            self.companion_apply_chess_turn(turn);
+        } else {
+            if self.st.cfg.companion.reactions {
+                let reset_ms = self.st.companion.on_chess_reaction(smooth_core::chess::ChessReaction::Calm, (0.0, 0.15), false);
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            self.dirty |= topic::COMPANION | topic::VIEW;
+        }
+    }
+
+    pub fn companion_chess_reset_score(&mut self) {
+        self.cancel(Tick::CompanionChess);
+        let ar = self.xo_prefers_arabic();
+        self.st.chess.reset_score(ar);
+        self.unsaved.chess = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    fn companion_apply_parchis_turn(&mut self, turn: smooth_core::parchis::ParchisTurn) {
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_parchis_reaction(turn.reaction, turn.gaze, self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            let anim_ms = if turn.think_delay_ms.is_some() { 95 } else { 45 };
+            self.after(Tick::CompanionAnim, anim_ms);
+            if turn.think_delay_ms.is_none() {
+                self.later(Tick::CompanionReset, reset_ms);
+            } else {
+                self.cancel(Tick::CompanionReset);
+            }
+        }
+        if let Some(delay) = turn.think_delay_ms {
+            self.later(Tick::CompanionParchis, delay);
+        } else {
+            self.cancel(Tick::CompanionParchis);
+        }
+        if turn.finished {
+            self.unsaved.parchis = true;
+            self.after(Tick::Save, 500);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_open_parchis(&mut self) {
+        self.cancel(Tick::CompanionXo);
+        self.cancel(Tick::CompanionDama);
+        self.cancel(Tick::CompanionChess);
+        self.companion_snake_pause();
+        if self.st.xo.bot_thinking || self.st.dama.bot_thinking || self.st.chess.bot_thinking {
+            self.st.xo.bot_thinking = false;
+            self.st.dama.bot_thinking = false;
+            self.st.chess.bot_thinking = false;
+            self.st.companion.thinking = false;
+        }
+        let ar = self.xo_prefers_arabic();
+        self.st.parchis.ensure_greeting(ar);
+        self.st.companion_mode = CompanionMode::Parchis;
+        self.set_field(None);
+        self.set_hud_type_mode(false);
+        if self.panel() != Some(&What::Companion) {
+            self.open(What::Companion, Some(self.st.main), None);
+        }
+        if let Some(turn) = self.st.parchis.resume_bot_turn(ar) {
+            self.companion_apply_parchis_turn(turn);
+            return;
+        }
+        if self.st.cfg.companion.reactions {
+            let reset_ms = self.st.companion.on_parchis_reaction(smooth_core::parchis::ParchisReaction::Excited, (0.0, 0.20), self.st.cfg.companion.stickers);
+            self.companion_ensure_pulse();
+            self.after(Tick::CompanionAnim, 45);
+            self.later(Tick::CompanionReset, reset_ms);
+        }
+        self.dirty |= topic::COMPANION | topic::VIEW;
+    }
+
+    pub fn companion_parchis_roll(&mut self) {
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.parchis.player_roll(ar) {
+            self.companion_apply_parchis_turn(turn);
+        }
+    }
+
+    pub fn companion_parchis_pick(&mut self, pawn: usize) {
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.parchis.player_pick(pawn, ar) {
+            self.companion_apply_parchis_turn(turn);
+        }
+    }
+
+    pub fn companion_parchis_bot_step(&mut self) {
+        if self.panel() != Some(&What::Companion) || self.st.companion_mode != CompanionMode::Parchis {
+            self.st.parchis.bot_thinking = false;
+            self.st.companion.thinking = false;
+            return;
+        }
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.parchis.step_bot(ar) {
+            self.companion_apply_parchis_turn(turn);
+        }
+    }
+
+    pub fn companion_parchis_new(&mut self) {
+        self.cancel(Tick::CompanionParchis);
+        let ar = self.xo_prefers_arabic();
+        if let Some(turn) = self.st.parchis.new_round(ar) {
+            self.companion_apply_parchis_turn(turn);
+        } else {
+            if self.st.cfg.companion.reactions {
+                let reset_ms = self.st.companion.on_parchis_reaction(smooth_core::parchis::ParchisReaction::Calm, (0.0, 0.15), false);
+                self.after(Tick::CompanionAnim, 45);
+                self.later(Tick::CompanionReset, reset_ms);
+            }
+            self.dirty |= topic::COMPANION | topic::VIEW;
+        }
+    }
+
+    pub fn companion_parchis_reset_score(&mut self) {
+        self.cancel(Tick::CompanionParchis);
+        let ar = self.xo_prefers_arabic();
+        self.st.parchis.reset_score(ar);
+        self.unsaved.parchis = true;
+        self.after(Tick::Save, 500);
         self.dirty |= topic::COMPANION | topic::VIEW;
     }
 
@@ -5314,7 +5731,7 @@ impl App {
         let more = self.st.companion.advance_frame();
         self.dirty |= topic::COMPANION;
         if more {
-            let step_ms = if self.st.xo.bot_thinking { 95 } else { 45 };
+            let step_ms = if self.st.xo.bot_thinking || self.st.dama.bot_thinking || self.st.chess.bot_thinking || self.st.parchis.bot_thinking { 95 } else { 45 };
             self.after(Tick::CompanionAnim, step_ms);
         }
     }
@@ -5408,6 +5825,15 @@ impl App {
         if u.snake {
             ok &= to.save(file(SNAKE), &st.snake.score).is_ok();
         }
+        if u.dama {
+            ok &= to.save(file(DAMA), &st.dama.score).is_ok();
+        }
+        if u.chess {
+            ok &= to.save(file(CHESS), &st.chess.score).is_ok();
+        }
+        if u.parchis {
+            ok &= to.save(file(PARCHIS), &st.parchis.score).is_ok();
+        }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
             self.unsaved = u;
@@ -5427,6 +5853,9 @@ impl App {
             Some(CHAT) => u.chat = true,
             Some(XO) => u.xo = true,
             Some(SNAKE) => u.snake = true,
+            Some(DAMA) => u.dama = true,
+            Some(CHESS) => u.chess = true,
+            Some(PARCHIS) => u.parchis = true,
             _ => return,
         }
         self.after(Tick::Save, 30_000);

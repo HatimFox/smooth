@@ -78,6 +78,9 @@ pub enum AgentAction {
     CompanionClickThrough(bool),
     PlayXo,
     PlaySnake,
+    PlayDama,
+    PlayChess,
+    PlayParchis,
     ClearChat,
 }
 
@@ -866,19 +869,46 @@ fn parse_single_clause(raw: &str, cfg: &Config, ar: bool) -> Option<(AgentAction
         return Some((AgentAction::ClearChat, msg.into()));
     }
 
-    // 10b. Companion mini-games (Dual Snake & XO).
-    let wants_snake = has_any(&n, &["snake", "ثعبان", "افعى", "أفعى", "افعتان", "أفعتان", "افعتين", "أفعتين", "الدوده", "الدودة"]);
-    if wants_snake {
-        let msg =
-            if ar { "هيا نلعب الأفعتان! اضغط ابدأ ووجّه أفعى الـ Smooth بالأسهم." } else { "Let's play Dual Snake! Hit Play and steer with the arrow keys." };
-        return Some((AgentAction::PlaySnake, msg.into()));
-    }
-    let wants_xo_word = n.split_whitespace().any(|w| matches!(w, "xo" | "x-o" | "tictactoe"))
-        || has_any(&n, &["tic tac toe", "tic-tac-toe", "x o", "اكس او", "اكس أو", "لعبه xo", "لعبة xo", "العب xo", "لنلعب xo", "نلعب xo"]);
-    let wants_play_generic = has_any(&n, &["play with me", "play a game", "play game", "العب معي", "نلعب لعبه", "لنلعب", "هيا نلعب", "اريد اللعب", "بدي العب"]);
-    if wants_xo_word || wants_play_generic {
-        let msg = if ar { "هيا نلعب XO! ابدأ أنت بـ X ولنرَ من سيفوز." } else { "Let's play XO! You're X — let's see who wins." };
-        return Some((AgentAction::PlayXo, msg.into()));
+    // 10b. Companion mini-games (Chess, Dama, Dual Snake, & XO).
+    // Let informational/rules questions (e.g. "قواعد الشطرنج", "rules of chess") reach the Knowledge Base.
+    let is_game_info_query =
+        has_any(&n, &["قواعد", "قاعده", "شرح", "تاريخ", "كيف", "ما هو", "ما هي", "تعريف", "كم قطعه", "عدد قطع", "rule", "rules", "history", "how to", "how does", "what is", "explain", "about "]);
+    if !is_game_info_query {
+        let wants_parchis = has_any(&n, &["parchis", "parchi", "parcheesi", "ludo", "بارتشي", "البارتشي", "بارشي", "البارشي", "لودو"]);
+        if wants_parchis {
+            let msg = if ar { "هيا نلعب البارتشي المغربي! ارمِ النرد لتخرج بـ 5!" } else { "Let's play Moroccan Parchís! Roll a 5 to exit!" };
+            return Some((AgentAction::PlayParchis, msg.into()));
+        }
+        let wants_chess = has_any(&n, &["chess", "شطرنج", "الشطرنج"]);
+        if wants_chess {
+            let msg = if ar { "هيا نلعب الشطرنج! أنت بالأبيض — ابدأ أول نقلة!" } else { "Let's play Chess! You're White — make the opening move!" };
+            return Some((AgentAction::PlayChess, msg.into()));
+        }
+        let wants_dama = has_any(&n, &["dama", "checkers", "draughts", "ضاما", "داما", "الضاما", "الداما"]);
+        if wants_dama {
+            let msg = if ar {
+                "هيا نلعب الضاما 8×8! الأكل إجباري والدامة تطير — ابدأ بحركتك!"
+            } else {
+                "Let's play 8×8 Dama! Captures are mandatory and Kings fly — your move!"
+            };
+            return Some((AgentAction::PlayDama, msg.into()));
+        }
+        let wants_snake = has_any(&n, &["snake", "ثعبان", "افعى", "أفعى", "افعتان", "أفعتان", "افعتين", "أفعتين", "الدوده", "الدودة"]);
+        if wants_snake {
+            let msg = if ar {
+                "هيا نلعب الأفعتان! اضغط ابدأ ووجّه أفعى الـ Smooth بالأسهم."
+            } else {
+                "Let's play Dual Snake! Hit Play and steer with the arrow keys."
+            };
+            return Some((AgentAction::PlaySnake, msg.into()));
+        }
+        let wants_xo_word = n.split_whitespace().any(|w| matches!(w, "xo" | "x-o" | "tictactoe"))
+            || has_any(&n, &["tic tac toe", "tic-tac-toe", "x o", "اكس او", "اكس أو", "لعبه xo", "لعبة xo", "العب xo", "لنلعب xo", "نلعب xo"]);
+        let wants_play_generic = has_any(&n, &["play with me", "play a game", "play game", "العب معي", "نلعب لعبه", "لنلعب", "هيا نلعب", "اريد اللعب", "بدي العب"]);
+        if wants_xo_word || wants_play_generic {
+            let msg = if ar { "هيا نلعب XO! ابدأ أنت بـ X ولنرَ من سيفوز." } else { "Let's play XO! You're X — let's see who wins." };
+            return Some((AgentAction::PlayXo, msg.into()));
+        }
     }
     if has_any(&n, &["reset quick tiles", "اعاده ضبط البلاطات"]) {
         let msg = if ar { "تمت إعادة البلاطات الأربع إلى الوضع الافتراضي." } else { "Reset the four quick tiles to defaults." };
@@ -3845,5 +3875,17 @@ mod tests {
         assert_eq!(snake_ar.actions, vec![AgentAction::PlaySnake]);
         let snake_en = try_execute_command("play snake", &cfg).unwrap();
         assert_eq!(snake_en.actions, vec![AgentAction::PlaySnake]);
+        let dama_ar = try_execute_command("العب ضاما", &cfg).unwrap();
+        assert_eq!(dama_ar.actions, vec![AgentAction::PlayDama]);
+        let dama_en = try_execute_command("play checkers", &cfg).unwrap();
+        assert_eq!(dama_en.actions, vec![AgentAction::PlayDama]);
+        let chess_ar = try_execute_command("العب شطرنج", &cfg).unwrap();
+        assert_eq!(chess_ar.actions, vec![AgentAction::PlayChess]);
+        let chess_en = try_execute_command("play chess", &cfg).unwrap();
+        assert_eq!(chess_en.actions, vec![AgentAction::PlayChess]);
+        let parchis_ar = try_execute_command("العب بارتشي", &cfg).unwrap();
+        assert_eq!(parchis_ar.actions, vec![AgentAction::PlayParchis]);
+        let parchis_en = try_execute_command("play parchis", &cfg).unwrap();
+        assert_eq!(parchis_en.actions, vec![AgentAction::PlayParchis]);
     }
 }

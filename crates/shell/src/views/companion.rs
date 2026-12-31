@@ -6,10 +6,13 @@ use crate::views::bar;
 use smooth_compose::painter::Shared;
 use smooth_compose::Painter;
 use smooth_core::ai_chat::{self, ChatMessage, ChatRole, QuickPrompt};
+use smooth_core::chess::{is_dark_square as chess_dark, ChessOutcome, Color as ChessColor, SIZE as CHESS_SIZE};
 use smooth_core::color::{rgb, Color};
 use smooth_core::companion::{Mood, Sticker, WeatherMood};
 use smooth_core::config::{CompanionProvider, CompanionStyle};
+use smooth_core::dama::{is_dark_square, DamaOutcome, Piece, SIZE as DAMA_SIZE};
 use smooth_core::i18n::tr;
+use smooth_core::parchis::{is_safe_square as parchis_safe, ParchisOutcome, PawnPos, Side as ParchisSide, TurnPhase as ParchisPhase, BOT_START, HOME_LEN, PLAYER_START, TRACK_LEN};
 use smooth_core::snake::{Dir, SnakeOutcome, SnakePhase, GRID_H, GRID_W};
 use smooth_core::xo::{Cell, Outcome};
 use smooth_core::{rect, Rect};
@@ -747,39 +750,36 @@ pub fn draw_panel(ui: &mut Ui) {
     }));
     ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), if floating { g::UNPIN } else { g::PIN }, float_tip, float_act);
     let mode = st.companion_mode;
-    let in_game = mode != CompanionMode::Chat;
+    let in_games_hub = mode == CompanionMode::Games;
+    let in_game = !matches!(mode, CompanionMode::Chat | CompanionMode::Games);
     let mode_btn = head.cut_right(34.0).center(30.0, 30.0);
-    if in_game {
+    if mode != CompanionMode::Chat {
         ui.p.fill(mode_btn, 10.0, c.accent.alpha(if c.dark { 0.22 } else { 0.16 }));
     }
-    ui.icon_button(
-        mode_btn,
-        if in_game { g::MESSAGE } else { g::GAMEPAD },
-        if in_game { tr("Chat") } else { tr("Play XO") },
-        Act::CompanionMode(if in_game { CompanionMode::Chat } else { CompanionMode::Xo }),
-    );
-    if in_game {
-        let (other_label, other_mode) = match mode {
-            CompanionMode::Xo => (tr("Snake"), CompanionMode::Snake),
-            _ => ("XO", CompanionMode::Xo),
-        };
-        let ow = (ui.p.measure(other_label, 11.5, 600).ceil() + 18.0).clamp(42.0, 86.0);
-        head.cut_right(4.0);
-        let pill = head.cut_right(ow).center(ow, 28.0);
-        ui.p.fill(pill, 10.0, c.track);
-        ui.center(other_label, pill, 11.5, 600, c.text);
-        ui.spot(pill, other_label, 10.0, Act::CompanionMode(other_mode));
-    } else if !st.chat.is_empty() || st.chat_busy {
+    let (mode_icon, mode_tip, mode_target) = if in_games_hub {
+        (g::MESSAGE, tr("Chat"), CompanionMode::Chat)
+    } else if in_game {
+        (g::GAMEPAD, tr("Games"), CompanionMode::Games)
+    } else {
+        (g::GAMEPAD, tr("Play games"), CompanionMode::Games)
+    };
+    ui.icon_button(mode_btn, mode_icon, mode_tip, Act::CompanionMode(mode_target));
+    if mode == CompanionMode::Chat && (!st.chat.is_empty() || st.chat_busy) {
         ui.icon_button(head.cut_right(34.0).center(30.0, 30.0), g::DELETE, tr("Clear chat"), Act::CompanionClear);
     }
     head.cut_right(6.0);
     let title = match mode {
         CompanionMode::Chat => tr("Companion"),
+        CompanionMode::Games => tr("Games"),
         CompanionMode::Xo => "XO",
         CompanionMode::Snake => tr("Dual Snake"),
+        CompanionMode::Dama => tr("Dama"),
+        CompanionMode::Chess => tr("Chess"),
+        CompanionMode::Parchis => tr("Parchís"),
     };
     ui.text(title, rect(head.x, head.y + 3.0, head.w, 22.0), 16.0, 600, c.text);
     let (sub, sub_accent) = match mode {
+        CompanionMode::Games => (tr("Companion").to_string(), false),
         CompanionMode::Xo => {
             if st.xo.bot_thinking {
                 (tr("Thinking…").to_string(), true)
@@ -792,6 +792,35 @@ pub fn draw_panel(ui: &mut Ui) {
             SnakePhase::Paused => (tr("Paused").to_string(), false),
             _ => (tr("Companion").to_string(), false),
         },
+        CompanionMode::Dama => {
+            if st.dama.bot_thinking {
+                (tr("Thinking…").to_string(), true)
+            } else if st.dama.must_capture() {
+                (tr("Capture required").to_string(), true)
+            } else {
+                (tr("Companion").to_string(), false)
+            }
+        }
+        CompanionMode::Chess => {
+            if st.chess.bot_thinking {
+                (tr("Thinking…").to_string(), true)
+            } else if st.chess.checked_king().is_some() && st.chess.outcome == ChessOutcome::Ongoing {
+                (tr("Check!").to_string(), true)
+            } else {
+                (tr("Companion").to_string(), false)
+            }
+        }
+        CompanionMode::Parchis => {
+            if st.parchis.bot_thinking {
+                (tr("Thinking…").to_string(), true)
+            } else if let Some(b) = st.parchis.bonus_steps {
+                (format!("+{b}"), true)
+            } else if st.parchis.six_as_twelve && st.parchis.phase == ParchisPhase::ChooseMove {
+                ("6 → 12".to_string(), true)
+            } else {
+                (tr("Companion").to_string(), false)
+            }
+        }
         CompanionMode::Chat => {
             if st.chat_busy {
                 (tr("Thinking…").to_string(), true)
@@ -805,12 +834,28 @@ pub fn draw_panel(ui: &mut Ui) {
     ui.text(&sub, rect(head.x, head.y + 24.0, head.w, 18.0), 12.0, if sub_accent { 600 } else { 400 }, if sub_accent { c.accent } else { c.dim });
 
     match mode {
+        CompanionMode::Games => {
+            draw_games_panel(ui, a);
+            return;
+        }
         CompanionMode::Xo => {
             draw_xo_panel(ui, a);
             return;
         }
         CompanionMode::Snake => {
             draw_snake_panel(ui, a);
+            return;
+        }
+        CompanionMode::Dama => {
+            draw_dama_panel(ui, a);
+            return;
+        }
+        CompanionMode::Chess => {
+            draw_chess_panel(ui, a);
+            return;
+        }
+        CompanionMode::Parchis => {
+            draw_parchis_panel(ui, a);
             return;
         }
         CompanionMode::Chat => {}
@@ -925,8 +970,12 @@ fn chat_body_height(ui: &Ui, area_w: f32) -> f32 {
     h + 4.0
 }
 
-/// Draws the scrollable message list inside `What::Companion`.
+/// Draws the scrollable message list or games grid inside `What::Companion`.
 pub fn body_panel(ui: &mut Ui) {
+    if ui.st.companion_mode == CompanionMode::Games {
+        draw_games_body(ui);
+        return;
+    }
     if ui.st.companion_mode != CompanionMode::Chat {
         return;
     }
@@ -1340,4 +1389,900 @@ fn draw_snake_panel(ui: &mut Ui, mut a: Rect) {
         ui.p.stroke(pill, 16.0, 1.0, c.line);
         ui.center(lbl, pill, 13.0, 600, c.text);
     }
+}
+
+/// Draws a crisp golden crown inside a promoted Flying King ("Dama") piece.
+fn draw_crown(ui: &mut Ui, cx: f32, cy: f32, s: f32, col: Color) {
+    let base_y = cy + s * 0.42;
+    let top_y = cy - s * 0.44;
+    let mid_y = cy + s * 0.02;
+    ui.p.line(cx - s * 0.56, base_y, cx + s * 0.56, base_y, 1.7, col);
+    ui.p.line(cx - s * 0.56, base_y, cx - s * 0.64, top_y + s * 0.16, 1.5, col);
+    ui.p.line(cx - s * 0.64, top_y + s * 0.16, cx - s * 0.24, mid_y, 1.5, col);
+    ui.p.line(cx - s * 0.24, mid_y, cx, top_y, 1.6, col);
+    ui.p.line(cx, top_y, cx + s * 0.24, mid_y, 1.6, col);
+    ui.p.line(cx + s * 0.24, mid_y, cx + s * 0.64, top_y + s * 0.16, 1.5, col);
+    ui.p.line(cx + s * 0.64, top_y + s * 0.16, cx + s * 0.56, base_y, 1.5, col);
+    ui.p.circle(cx, top_y - 0.5, 1.3, col);
+}
+
+/// Draws the interactive 8×8 Moroccan/Spanish Dama mini-game inside `What::Companion`.
+fn draw_dama_panel(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let dm = &st.dama;
+    let bot_col = if c.dark { rgb(0xfb7185) } else { rgb(0xe11d48) };
+    let gold = if c.dark { rgb(0xfde047) } else { rgb(0xd97706) };
+    let win_col = match dm.outcome {
+        DamaOutcome::PlayerWin => Some(c.accent),
+        DamaOutcome::BotWin => Some(bot_col),
+        _ => None,
+    };
+
+    // 1. Live vertically centered speech/reaction bubble.
+    let quip_box = a.cut_top(40.0);
+    a.cut_top(8.0);
+    let quip_bg = match dm.outcome {
+        DamaOutcome::PlayerWin => c.accent.alpha(if c.dark { 0.18 } else { 0.12 }),
+        DamaOutcome::BotWin => bot_col.alpha(if c.dark { 0.18 } else { 0.12 }),
+        _ => c.card,
+    };
+    ui.p.fill(quip_box, 13.0, quip_bg);
+    if let Some(col) = win_col {
+        ui.p.stroke(quip_box, 13.0, 1.0, col.alpha(0.42));
+    }
+    let quip_text = if dm.quip.is_empty() { tr("Play Dama") } else { dm.quip.as_str() };
+    let quip_w = (quip_box.w - 24.0).max(80.0);
+    let quip_weight = if dm.outcome != DamaOutcome::Ongoing { 600 } else { 500 };
+    let quip_h = ui.p.shared().measure(quip_text, 12.5, quip_weight, Some(quip_w)).1.ceil().min(quip_box.h - 6.0);
+    let inner_q = rect(quip_box.x + 12.0, quip_box.cy() - quip_h * 0.5, quip_w, quip_h);
+    ui.p.text(quip_text, inner_q, smooth_compose::TextStyle { size: 12.5, weight: quip_weight, align: smooth_compose::Align::Center, color: c.text, wrap: true });
+
+    // 2. Compact 3-column scoreboard (You · pieces, Draw, Bot · pieces).
+    let score_row = a.cut_top(42.0);
+    a.cut_top(8.0);
+    let (p_cnt, b_cnt) = dm.piece_counts();
+    let sgap = 8.0;
+    let sw = ((score_row.w - sgap * 2.0) / 3.0).floor();
+    let stats = [
+        (format!("{} · {p_cnt}", tr("You")), dm.score.wins, c.accent, dm.outcome == DamaOutcome::PlayerWin),
+        (tr("Draw").to_string(), dm.score.draws, c.dim, dm.outcome == DamaOutcome::Draw),
+        (format!("{} · {b_cnt}", tr("Bot")), dm.score.losses, bot_col, dm.outcome == DamaOutcome::BotWin),
+    ];
+    for (idx, (label, count, col, active)) in stats.into_iter().enumerate() {
+        let sx = score_row.x + idx as f32 * (sw + sgap);
+        let w = if idx == 2 { score_row.right() - sx } else { sw };
+        let card = rect(sx, score_row.y, w, score_row.h);
+        ui.p.fill(card, 12.0, if active { col.alpha(if c.dark { 0.20 } else { 0.14 }) } else { c.well });
+        if active {
+            ui.p.stroke(card, 12.0, 1.0, col.alpha(0.45));
+        }
+        ui.center(&count.to_string(), rect(card.x, card.y + 3.0, card.w, 20.0), 15.0, 700, if count > 0 || active { col } else { c.text });
+        ui.center(&label, rect(card.x, card.y + 23.0, card.w, 16.0), 11.0, 500, c.dim);
+    }
+
+    // 3. Bottom footer actions (Rematch/New round + Reset score + Chat).
+    let mut foot = a.cut_bottom(36.0);
+    a.cut_bottom(8.0);
+    let chat_label = tr("Chat");
+    let chat_w = (ui.p.measure(chat_label, 12.0, 600).ceil() + 34.0).clamp(72.0, 118.0);
+    let chat_r = foot.cut_right(chat_w);
+    foot.cut_right(8.0);
+    ui.button(chat_r, Some(g::MESSAGE), chat_label, Kind::Normal, Act::CompanionMode(CompanionMode::Chat));
+    if dm.score.total() > 0 {
+        let reset_r = foot.cut_right(36.0);
+        foot.cut_right(8.0);
+        ui.p.fill(reset_r, 12.0, c.track);
+        ui.icon_button(reset_r, g::REFRESH, tr("Reset score"), Act::CompanionDamaResetScore);
+    }
+    let finished = dm.outcome != DamaOutcome::Ongoing;
+    let new_label = if finished { tr("Rematch") } else { tr("New round") };
+    ui.button(foot, Some(g::PLAY), new_label, if finished { Kind::Primary } else { Kind::Normal }, Act::CompanionDamaNew);
+
+    // 4. Sleek 8×8 Moroccan Dama Board (dark playable squares where (r+c)%2==0; near-left is light).
+    let cell = (a.h.min(a.w) / DAMA_SIZE as f32).floor().clamp(24.0, 36.0);
+    let side = cell * DAMA_SIZE as f32;
+    let board = a.center(side, side);
+    let frame = board.inset(-4.0, -4.0);
+    ui.p.fill(frame, 12.0, c.well);
+    ui.p.stroke(frame, 12.0, 1.0, win_col.map_or(c.line, |col| col.alpha(0.55)));
+
+    let dark_sq = if c.dark { rgb(0x1e2532) } else { rgb(0xcbd5e1) };
+    let light_sq = if c.dark { rgb(0x11151d) } else { rgb(0xf1f5f9) };
+    let targets = dm.targets();
+    let must_cap = dm.must_capture();
+
+    for r in 0..DAMA_SIZE {
+        for col in 0..DAMA_SIZE {
+            let sq = r * DAMA_SIZE + col;
+            let sr = rect(board.x + col as f32 * cell, board.y + r as f32 * cell, cell, cell);
+            let playable = is_dark_square(r, col);
+            let mut bg = if playable { dark_sq } else { light_sq };
+            if playable {
+                if let Some((lf, lt)) = dm.last_move {
+                    if sq == lf || sq == lt {
+                        bg = bg.mix(c.accent, if c.dark { 0.18 } else { 0.15 });
+                    }
+                }
+                if dm.selected == Some(sq) {
+                    bg = bg.mix(c.accent, if c.dark { 0.34 } else { 0.28 });
+                }
+            }
+            ui.p.fill(sr, 2.0, bg);
+
+            if !playable {
+                continue;
+            }
+
+            let target = targets.iter().find(|&&(t, _)| t == sq).copied();
+            let selectable = dm.can_select(sq);
+            let ghosted = dm.chain.as_ref().is_some_and(|ch| ch.captured.contains(&sq));
+
+            // Subtle mandatory-capture hint ring on pieces that MUST jump when nothing is selected yet.
+            if must_cap && dm.selected.is_none() && selectable {
+                ui.p.stroke(sr.inset(1.5, 1.5), 5.0, 1.4, gold.alpha(0.75));
+            }
+
+            let piece = dm.board[sq];
+            if piece != Piece::Empty {
+                let is_player = matches!(piece, Piece::PlayerMan | Piece::PlayerKing);
+                let base_col = if is_player { c.accent } else { bot_col };
+                let alpha = if ghosted { 0.32 } else { 1.0 };
+                let pr = (cell * 0.37).clamp(8.5, 12.5);
+                if c.dark && !ghosted {
+                    ui.p.circle(sr.cx(), sr.cy() + 1.0, pr + 1.2, Color::BLACK.alpha(0.35));
+                }
+                ui.p.circle(sr.cx(), sr.cy(), pr, base_col.alpha(alpha));
+                ui.p.ring(sr.cx(), sr.cy(), pr * 0.72, 1.4, 1.0, Color::WHITE.alpha(0.28 * alpha), Color::WHITE.alpha(0.28 * alpha));
+                if piece.is_king() {
+                    draw_crown(ui, sr.cx(), sr.cy(), pr * 0.78, if c.dark { gold.alpha(alpha) } else { Color::WHITE.alpha(alpha) });
+                }
+            } else if let Some((_, is_cap)) = target {
+                if is_cap {
+                    ui.p.ring(sr.cx(), sr.cy(), cell * 0.28, 2.4, 1.0, gold, gold);
+                    ui.p.circle(sr.cx(), sr.cy(), cell * 0.11, gold.alpha(0.85));
+                } else {
+                    ui.p.circle(sr.cx(), sr.cy(), cell * 0.15, c.accent.alpha(0.80));
+                }
+            }
+
+            if target.is_some() || selectable || dm.board[sq].side() == Some(smooth_core::dama::Side::Player) {
+                ui.spot(sr, &format!("Dama {sq}"), 4.0, Act::CompanionDamaClick(sq));
+            }
+        }
+    }
+}
+
+/// Draws the interactive 8×8 Chess mini-game inside `What::Companion`.
+fn draw_chess_panel(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let ch = &st.chess;
+    let bot_col = if c.dark { rgb(0xfb7185) } else { rgb(0xbe123c) };
+    let gold = if c.dark { rgb(0xfde047) } else { rgb(0xd97706) };
+    let win_col = match ch.outcome {
+        ChessOutcome::PlayerWin => Some(c.accent),
+        ChessOutcome::BotWin => Some(bot_col),
+        _ => None,
+    };
+
+    // 1. Live vertically centered speech/reaction bubble.
+    let quip_box = a.cut_top(36.0);
+    a.cut_top(6.0);
+    let quip_bg = match ch.outcome {
+        ChessOutcome::PlayerWin => c.accent.alpha(if c.dark { 0.18 } else { 0.12 }),
+        ChessOutcome::BotWin => bot_col.alpha(if c.dark { 0.18 } else { 0.12 }),
+        _ => c.card,
+    };
+    ui.p.fill(quip_box, 12.0, quip_bg);
+    if let Some(col) = win_col {
+        ui.p.stroke(quip_box, 12.0, 1.0, col.alpha(0.42));
+    }
+    let quip_text = if ch.quip.is_empty() { tr("Play Chess") } else { ch.quip.as_str() };
+    let quip_w = (quip_box.w - 22.0).max(80.0);
+    let quip_weight = if ch.outcome != ChessOutcome::Ongoing { 600 } else { 500 };
+    let quip_h = ui.p.shared().measure(quip_text, 12.0, quip_weight, Some(quip_w)).1.ceil().min(quip_box.h - 4.0);
+    let inner_q = rect(quip_box.x + 11.0, quip_box.cy() - quip_h * 0.5, quip_w, quip_h);
+    ui.p.text(quip_text, inner_q, smooth_compose::TextStyle { size: 12.0, weight: quip_weight, align: smooth_compose::Align::Center, color: c.text, wrap: true });
+
+    // 2. Compact 3-column scoreboard (You · material lead, Draw, Bot · material lead).
+    let score_row = a.cut_top(38.0);
+    a.cut_top(6.0);
+    let (wm, bm) = ch.material_counts();
+    let you_lbl = if wm > bm { format!("{} +{}", tr("You"), wm - bm) } else { tr("You").into() };
+    let bot_lbl = if bm > wm { format!("{} +{}", tr("Bot"), bm - wm) } else { tr("Bot").into() };
+    let sgap = 8.0;
+    let sw = ((score_row.w - sgap * 2.0) / 3.0).floor();
+    let stats = [
+        (you_lbl, ch.score.wins, c.accent, ch.outcome == ChessOutcome::PlayerWin),
+        (tr("Draw").to_string(), ch.score.draws, c.dim, ch.outcome == ChessOutcome::Draw),
+        (bot_lbl, ch.score.losses, bot_col, ch.outcome == ChessOutcome::BotWin),
+    ];
+    for (idx, (label, count, col, active)) in stats.into_iter().enumerate() {
+        let sx = score_row.x + idx as f32 * (sw + sgap);
+        let w = if idx == 2 { score_row.right() - sx } else { sw };
+        let card = rect(sx, score_row.y, w, score_row.h);
+        ui.p.fill(card, 11.0, if active { col.alpha(if c.dark { 0.20 } else { 0.14 }) } else { c.well });
+        if active {
+            ui.p.stroke(card, 11.0, 1.0, col.alpha(0.45));
+        }
+        ui.center(&count.to_string(), rect(card.x, card.y + 2.0, card.w, 18.0), 14.5, 700, if count > 0 || active { col } else { c.text });
+        ui.center(&label, rect(card.x, card.y + 20.0, card.w, 15.0), 10.5, 500, c.dim);
+    }
+
+    // 3. Bottom footer actions (Rematch/New round + Reset score + Chat).
+    let mut foot = a.cut_bottom(34.0);
+    a.cut_bottom(6.0);
+    let chat_label = tr("Chat");
+    let chat_w = (ui.p.measure(chat_label, 12.0, 600).ceil() + 34.0).clamp(72.0, 118.0);
+    let chat_r = foot.cut_right(chat_w);
+    foot.cut_right(8.0);
+    ui.button(chat_r, Some(g::MESSAGE), chat_label, Kind::Normal, Act::CompanionMode(CompanionMode::Chat));
+    if ch.score.total() > 0 {
+        let reset_r = foot.cut_right(34.0);
+        foot.cut_right(8.0);
+        ui.p.fill(reset_r, 11.0, c.track);
+        ui.icon_button(reset_r, g::REFRESH, tr("Reset score"), Act::CompanionChessResetScore);
+    }
+    let finished = ch.outcome != ChessOutcome::Ongoing;
+    let new_label = if finished { tr("Rematch") } else { tr("New round") };
+    ui.button(foot, Some(g::PLAY), new_label, if finished { Kind::Primary } else { Kind::Normal }, Act::CompanionChessNew);
+
+    // 4. Crisp 8×8 Chessboard with Staunton pieces & check/capture highlights.
+    let cell = (a.h.min(a.w) / CHESS_SIZE as f32).floor().clamp(24.0, 36.0);
+    let side = cell * CHESS_SIZE as f32;
+    let board = a.center(side, side);
+    let frame = board.inset(-4.0, -4.0);
+    ui.p.fill(frame, 12.0, c.well);
+    ui.p.stroke(frame, 12.0, 1.0, win_col.map_or(c.line, |col| col.alpha(0.55)));
+
+    let dark_sq = if c.dark { rgb(0x1b2230) } else { rgb(0xb8c4d4) };
+    let light_sq = if c.dark { rgb(0x2a3345) } else { rgb(0xeef2f7) };
+    let player_col = if c.dark { c.accent.mix(Color::WHITE, 0.14) } else { c.accent };
+    let targets = ch.targets();
+    let checked = ch.checked_king();
+    let glyph_sz = (cell * 0.74).clamp(16.0, 23.0);
+
+    for r in 0..CHESS_SIZE {
+        for col in 0..CHESS_SIZE {
+            let sq = r * CHESS_SIZE + col;
+            let sr = rect(board.x + col as f32 * cell, board.y + r as f32 * cell, cell, cell);
+            let mut bg = if chess_dark(r, col) { dark_sq } else { light_sq };
+            if let Some((lf, lt)) = ch.last_move {
+                if sq == lf || sq == lt {
+                    bg = bg.mix(gold, if c.dark { 0.16 } else { 0.22 });
+                }
+            }
+            if ch.selected == Some(sq) {
+                bg = bg.mix(if c.dark { Color::WHITE } else { Color::BLACK }, 0.16);
+            }
+            if checked == Some(sq) {
+                bg = bg.mix(c.bad, if c.dark { 0.55 } else { 0.45 });
+            }
+            ui.p.fill(sr, 2.0, bg);
+            if ch.selected == Some(sq) {
+                ui.p.stroke(sr.inset(1.0, 1.0), 3.0, 1.6, c.accent);
+            }
+
+            let target = targets.iter().find(|&&(t, _)| t == sq).copied();
+            let selectable = ch.can_select(sq);
+
+            if let Some(piece) = ch.pos.board[sq] {
+                let g = piece.kind.glyph();
+                let shadow = Color::BLACK.alpha(if c.dark { 0.60 } else { 0.42 });
+                ui.p.text_mono(
+                    g,
+                    rect(sr.x + 0.8, sr.y + 1.1, sr.w, sr.h),
+                    smooth_compose::TextStyle { size: glyph_sz, weight: 600, align: smooth_compose::Align::Center, color: shadow, wrap: false },
+                );
+                let pcol = if piece.color == ChessColor::White { player_col } else { bot_col };
+                ui.p.text_mono(g, sr, smooth_compose::TextStyle { size: glyph_sz, weight: 600, align: smooth_compose::Align::Center, color: pcol, wrap: false });
+            }
+
+            if let Some((_, is_cap)) = target {
+                if is_cap {
+                    ui.p.ring(sr.cx(), sr.cy(), cell * 0.42, 2.2, 1.0, gold, gold);
+                } else {
+                    ui.p.circle(sr.cx(), sr.cy(), cell * 0.15, c.accent.alpha(0.82));
+                }
+            }
+
+            if target.is_some() || selectable {
+                ui.spot(sr, &format!("Chess {sq}"), 4.0, Act::CompanionChessClick(sq));
+            }
+        }
+    }
+}
+
+const GAME_COLS: usize = 2;
+const GAME_CARD_H: f32 = 122.0;
+const GAME_GAP: f32 = 10.0;
+
+struct GameCard {
+    mode: CompanionMode,
+    label: &'static str,
+    wins: u32,
+    losses: u32,
+    total: u32,
+    tag: &'static str,
+}
+
+fn games_list(st: &State) -> [GameCard; 5] {
+    [
+        GameCard { mode: CompanionMode::Xo, label: "XO", wins: st.xo.score.wins, losses: st.xo.score.losses, total: st.xo.score.total(), tag: "3×3" },
+        GameCard { mode: CompanionMode::Snake, label: tr("Dual Snake"), wins: st.snake.score.wins, losses: st.snake.score.losses, total: st.snake.score.total(), tag: "26×17" },
+        GameCard { mode: CompanionMode::Dama, label: tr("Dama"), wins: st.dama.score.wins, losses: st.dama.score.losses, total: st.dama.score.total(), tag: "8×8" },
+        GameCard { mode: CompanionMode::Chess, label: tr("Chess"), wins: st.chess.score.wins, losses: st.chess.score.losses, total: st.chess.score.total(), tag: "8×8" },
+        GameCard { mode: CompanionMode::Parchis, label: tr("Parchís"), wins: st.parchis.score.wins, losses: st.parchis.score.losses, total: st.parchis.score.total(), tag: "68" },
+    ]
+}
+
+/// Draws the fixed footer and reserves the scrollable body for the Companion Games Hub.
+fn draw_games_panel(ui: &mut Ui, mut a: Rect) {
+    // Bottom footer: return straight to Chat.
+    let foot = a.cut_bottom(34.0);
+    a.cut_bottom(10.0);
+    ui.button(foot, Some(g::MESSAGE), tr("Chat"), Kind::Normal, Act::CompanionMode(CompanionMode::Chat));
+
+    let count = games_list(ui.st).len();
+    let rows = count.div_ceil(GAME_COLS).max(1);
+    let total = 4.0 + rows as f32 * GAME_CARD_H + (rows as f32 - 1.0) * GAME_GAP + 4.0;
+    ui.out.body = Some((a, total));
+}
+
+/// Draws the scrollable left-aligned 2-column grid of all available Companion mini-games.
+fn draw_games_body(ui: &mut Ui) {
+    let (st, c) = (ui.st, ui.c);
+    let bot_col = if c.dark { rgb(0xfb7185) } else { rgb(0xbe123c) };
+    let a = ui.p.area();
+    let games = games_list(st);
+    let card_w = ((a.w - GAME_GAP * (GAME_COLS as f32 - 1.0)) / GAME_COLS as f32).floor();
+
+    for (idx, g) in games.into_iter().enumerate() {
+        let r = idx / GAME_COLS;
+        let col = idx % GAME_COLS;
+        let x = a.x + col as f32 * (card_w + GAME_GAP);
+        let y = a.y + 4.0 + r as f32 * (GAME_CARD_H + GAME_GAP);
+        let w = if col + 1 == GAME_COLS { a.right() - x } else { card_w };
+        let card = rect(x, y, w, GAME_CARD_H);
+
+        ui.p.fill(card, 14.0, c.card);
+        ui.p.stroke(card, 14.0, 1.0, c.line);
+
+        let icon_side = 50.0;
+        let icon_box = rect(card.cx() - icon_side * 0.5, card.y + 14.0, icon_side, icon_side);
+        draw_game_icon(ui, icon_box, g.mode, bot_col);
+
+        let title_r = rect(card.x + 8.0, icon_box.bottom() + 8.0, card.w - 16.0, 20.0);
+        ui.center(g.label, title_r, 13.5, 600, c.text);
+
+        let meta_r = rect(card.x + 8.0, title_r.bottom() + 1.0, card.w - 16.0, 16.0);
+        if g.total > 0 {
+            let score_txt = format!("{} – {}", g.wins, g.losses);
+            let sw = ui.p.measure(&score_txt, 11.0, 600);
+            ui.p.circle(meta_r.cx() - sw * 0.5 - 7.0, meta_r.cy(), 2.6, c.accent);
+            ui.center(&score_txt, meta_r, 11.0, 600, c.dim);
+            ui.p.circle(meta_r.cx() + sw * 0.5 + 7.0, meta_r.cy(), 2.6, bot_col);
+        } else {
+            ui.center(g.tag, meta_r, 11.0, 500, c.dim);
+        }
+
+        ui.spot(card, g.label, 14.0, Act::CompanionMode(g.mode));
+    }
+}
+
+/// Draws a bespoke mini-icon for each Companion game card.
+fn draw_game_icon(ui: &mut Ui, box_r: Rect, mode: CompanionMode, bot_col: Color) {
+    let c = ui.c;
+    let gold = if c.dark { rgb(0xfde047) } else { rgb(0xd97706) };
+    let well_bg = if c.dark { rgb(0x141923) } else { rgb(0xe7edf5) };
+    ui.p.fill(box_r, 13.0, well_bg);
+    ui.p.stroke(box_r, 13.0, 1.0, c.line);
+
+    let inner = box_r.inset(6.0, 6.0);
+    match mode {
+        CompanionMode::Xo => {
+            let mid_x = inner.cx();
+            let mid_y = inner.cy();
+            ui.p.line(mid_x, inner.y + 2.0, mid_x, inner.bottom() - 2.0, 1.3, c.line);
+            ui.p.line(inner.x + 2.0, mid_y, inner.right() - 2.0, mid_y, 1.3, c.line);
+            let q = inner.w * 0.25;
+            // Blue X in top-left.
+            let (x1, y1) = (inner.x + q, inner.y + q);
+            let d = q * 0.52;
+            ui.p.line(x1 - d, y1 - d, x1 + d, y1 + d, 2.6, c.accent);
+            ui.p.line(x1 + d, y1 - d, x1 - d, y1 + d, 2.6, c.accent);
+            // Coral O in bottom-right.
+            let (x2, y2) = (inner.right() - q, inner.bottom() - q);
+            ui.p.ring(x2, y2, q * 0.56, 2.5, 1.0, bot_col, bot_col);
+            // Subtle X in bottom-left.
+            let (x3, y3) = (inner.x + q, inner.bottom() - q);
+            let d2 = q * 0.44;
+            ui.p.line(x3 - d2, y3 - d2, x3 + d2, y3 + d2, 2.0, c.accent.alpha(0.40));
+            ui.p.line(x3 + d2, y3 - d2, x3 - d2, y3 + d2, 2.0, c.accent.alpha(0.40));
+        }
+        CompanionMode::Snake => {
+            let u = (inner.w / 5.0).floor();
+            let ox = inner.cx() - u * 2.5;
+            let oy = inner.cy() - u * 2.5;
+            let tile = |cx: usize, cy: usize, col: Color| {
+                ui.p.fill(rect(ox + cx as f32 * u + 1.0, oy + cy as f32 * u + 1.0, u - 2.0, u - 2.0), 2.5, col);
+            };
+            // Subtle GitHub-style background dots.
+            let dot = if c.dark { rgb(0x212836) } else { rgb(0xcbd5e1) };
+            for gy in 0..5 {
+                for gx in 0..5 {
+                    tile(gx, gy, dot);
+                }
+            }
+            // Blue player snake (bottom-left moving right).
+            for &(sx, sy) in &[(0, 4), (0, 3), (1, 3), (2, 3)] {
+                tile(sx, sy, c.accent);
+            }
+            // Coral bot snake (top-right moving left).
+            for &(sx, sy) in &[(4, 0), (4, 1), (3, 1), (2, 1)] {
+                tile(sx, sy, bot_col);
+            }
+            // Green apple in center-right.
+            let food_col = if c.dark { rgb(0x4ade80) } else { rgb(0x16a34a) };
+            ui.p.circle(ox + 3.5 * u, oy + 3.5 * u, u * 0.38, food_col);
+        }
+        CompanionMode::Dama => {
+            let half = (inner.w * 0.5).floor();
+            let ox = inner.cx() - half;
+            let oy = inner.cy() - half;
+            let dark_sq = if c.dark { rgb(0x222c3c) } else { rgb(0xb8c4d4) };
+            let light_sq = if c.dark { rgb(0x11151d) } else { rgb(0xf1f5f9) };
+            for r in 0..2 {
+                for col in 0..2 {
+                    let sr = rect(ox + col as f32 * half, oy + r as f32 * half, half, half);
+                    ui.p.fill(sr, 2.5, if (r + col) % 2 == 0 { light_sq } else { dark_sq });
+                }
+            }
+            let pr = (half * 0.39).clamp(6.5, 9.5);
+            // Coral bot checker (top-right).
+            let tr_sq = rect(ox + half, oy, half, half);
+            ui.p.circle(tr_sq.cx(), tr_sq.cy(), pr, bot_col);
+            ui.p.ring(tr_sq.cx(), tr_sq.cy(), pr * 0.70, 1.2, 1.0, Color::WHITE.alpha(0.30), Color::WHITE.alpha(0.30));
+            // Blue player king with golden crown (bottom-left).
+            let bl_sq = rect(ox, oy + half, half, half);
+            ui.p.circle(bl_sq.cx(), bl_sq.cy(), pr, c.accent);
+            ui.p.ring(bl_sq.cx(), bl_sq.cy(), pr * 0.70, 1.2, 1.0, Color::WHITE.alpha(0.30), Color::WHITE.alpha(0.30));
+            draw_crown(ui, bl_sq.cx(), bl_sq.cy(), pr * 0.78, if c.dark { gold } else { Color::WHITE });
+        }
+        CompanionMode::Chess => {
+            let half = (inner.w * 0.5).floor();
+            let ox = inner.cx() - half;
+            let oy = inner.cy() - half;
+            let dark_sq = if c.dark { rgb(0x1f2735) } else { rgb(0xb8c4d4) };
+            let light_sq = if c.dark { rgb(0x2f394c) } else { rgb(0xeef2f7) };
+            for r in 0..2 {
+                for col in 0..2 {
+                    let sr = rect(ox + col as f32 * half, oy + r as f32 * half, half, half);
+                    ui.p.fill(sr, 2.5, if (r + col) % 2 == 0 { light_sq } else { dark_sq });
+                }
+            }
+            let sz = (half * 0.86).clamp(14.0, 20.0);
+            let player_col = if c.dark { c.accent.mix(Color::WHITE, 0.14) } else { c.accent };
+            let tr_sq = rect(ox + half, oy, half, half);
+            ui.p.text_mono("\u{265A}\u{FE0E}", tr_sq, smooth_compose::TextStyle { size: sz, weight: 600, align: smooth_compose::Align::Center, color: bot_col, wrap: false });
+            let bl_sq = rect(ox, oy + half, half, half);
+            ui.p.text_mono("\u{265E}\u{FE0E}", bl_sq, smooth_compose::TextStyle { size: sz, weight: 600, align: smooth_compose::Align::Center, color: player_col, wrap: false });
+        }
+        CompanionMode::Parchis => {
+            let gap = 3.0;
+            let q = ((inner.w - gap) * 0.5).floor();
+            let ox = inner.cx() - q - gap * 0.5;
+            let oy = inner.cy() - q - gap * 0.5;
+            let yellow = rgb(0xeab308).alpha(if c.dark { 0.28 } else { 0.32 });
+            let green = rgb(0x22c55e).alpha(if c.dark { 0.28 } else { 0.32 });
+            // 4 corner houses: Top-Left Bot (Coral), Bottom-Right Player (Accent), other two dimmed inactive.
+            ui.p.fill(rect(ox, oy, q, q), 4.0, bot_col.alpha(0.85));
+            ui.p.fill(rect(ox + q + gap, oy, q, q), 4.0, yellow);
+            ui.p.fill(rect(ox, oy + q + gap, q, q), 4.0, green);
+            ui.p.fill(rect(ox + q + gap, oy + q + gap, q, q), 4.0, c.accent.alpha(0.90));
+            // Crisp center die showing 5!
+            let die_s = (inner.w * 0.44).clamp(13.0, 18.0);
+            let die_r = inner.center(die_s, die_s);
+            ui.p.fill(die_r, 3.5, if c.dark { rgb(0xf8fafc) } else { Color::WHITE });
+            ui.p.stroke(die_r, 3.5, 1.0, Color::BLACK.alpha(0.28));
+            draw_die_pips(ui, die_r, 5, rgb(0x0f172a));
+        }
+        CompanionMode::Chat | CompanionMode::Games => {}
+    }
+}
+
+/// Draws crisp standard die pips (`1..=6`) inside `r`.
+fn draw_die_pips(ui: &mut Ui, r: Rect, val: u8, col: Color) {
+    let cx = r.cx();
+    let cy = r.cy();
+    let dx = r.w * 0.25;
+    let dy = r.h * 0.25;
+    let pr = (r.w * 0.105).clamp(1.4, 2.8);
+    let dots: &[(f32, f32)] = match val {
+        1 => &[(0.0, 0.0)],
+        2 => &[(-1.0, -1.0), (1.0, 1.0)],
+        3 => &[(-1.0, -1.0), (0.0, 0.0), (1.0, 1.0)],
+        4 => &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)],
+        5 => &[(-1.0, -1.0), (1.0, -1.0), (0.0, 0.0), (-1.0, 1.0), (1.0, 1.0)],
+        _ => &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (1.0, 1.0)],
+    };
+    for &(ox, oy) in dots {
+        ui.p.circle(cx + ox * dx, cy + oy * dy, pr, col);
+    }
+}
+
+/// Maps outer track square `sq` (`0..68`) to `(cell_rect, is_vertical_arm)` on a 22-unit Parchís board.
+fn parchis_outer_rect(board: Rect, step: f32, sq: usize) -> (Rect, bool) {
+    let h = step * 8.0;
+    let lane = step * 2.0;
+    let c_sz = lane * 3.0;
+    let x = board.x;
+    let y = board.y;
+    match sq {
+        // Left arm bottom lane going right: 65..68, 1..4 (idx 64..67, 0..3).
+        64..=67 => (rect(x + (sq - 64) as f32 * step, y + h + lane * 2.0, step, lane), false),
+        0..=3 => (rect(x + (sq + 4) as f32 * step, y + h + lane * 2.0, step, lane), false),
+        // Bottom arm left lane going down: 5..12 (idx 4..11).
+        4..=11 => (rect(x + h, y + h + c_sz + (sq - 4) as f32 * step, lane, step), true),
+        // Bottom arm middle tip: 13 (idx 12).
+        12 => (rect(x + h + lane, y + h + c_sz + 7.0 * step, lane, step), true),
+        // Bottom arm right lane going up: 14..21 (idx 13..20).
+        13..=20 => (rect(x + h + lane * 2.0, y + h + c_sz + (20 - sq) as f32 * step, lane, step), true),
+        // Right arm bottom lane going right: 22..29 (idx 21..28).
+        21..=28 => (rect(x + h + c_sz + (sq - 21) as f32 * step, y + h + lane * 2.0, step, lane), false),
+        // Right arm middle tip: 30 (idx 29).
+        29 => (rect(x + h + c_sz + 7.0 * step, y + h + lane, step, lane), false),
+        // Right arm top lane going left: 31..38 (idx 30..37).
+        30..=37 => (rect(x + h + c_sz + (37 - sq) as f32 * step, y + h, step, lane), false),
+        // Top arm right lane going up: 39..46 (idx 38..45).
+        38..=45 => (rect(x + h + lane * 2.0, y + (45 - sq) as f32 * step, lane, step), true),
+        // Top arm middle tip: 47 (idx 46).
+        46 => (rect(x + h + lane, y, lane, step), true),
+        // Top arm left lane going down: 48..55 (idx 47..54).
+        47..=54 => (rect(x + h, y + (sq - 47) as f32 * step, lane, step), true),
+        // Left arm top lane going left: 56..63 (idx 55..62).
+        55..=62 => (rect(x + (62 - sq) as f32 * step, y + h, step, lane), false),
+        // Left arm middle tip: 64 (idx 63).
+        _ => (rect(x, y + h + lane, step, lane), false),
+    }
+}
+
+/// Maps private home-stretch square (`lane_step` in `0..7`, outer toward center) for Player (bottom) or Bot (top).
+fn parchis_home_rect(board: Rect, step: f32, side: ParchisSide, lane_step: u8) -> Rect {
+    let h = step * 8.0;
+    let lane = step * 2.0;
+    let c_sz = lane * 3.0;
+    match side {
+        ParchisSide::Player => rect(board.x + h + lane, board.y + h + c_sz + (6 - lane_step as usize) as f32 * step, lane, step),
+        ParchisSide::Bot => rect(board.x + h + lane, board.y + (lane_step as usize + 1) as f32 * step, lane, step),
+    }
+}
+
+/// Draws the authentic 68-square Moroccan 1-die Parchís board (1v1 diagonally opposite, 2 inactive houses dimmed).
+fn draw_parchis_panel(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let pa = &st.parchis;
+    let bot_col = if c.dark { rgb(0xfb7185) } else { rgb(0xbe123c) };
+    let gold = if c.dark { rgb(0xfde047) } else { rgb(0xd97706) };
+    let win_col = match pa.outcome {
+        ParchisOutcome::PlayerWin => Some(c.accent),
+        ParchisOutcome::BotWin => Some(bot_col),
+        ParchisOutcome::Ongoing => None,
+    };
+
+    // 1. Live vertically centered speech/reaction bubble.
+    let quip_box = a.cut_top(34.0);
+    a.cut_top(5.0);
+    let quip_bg = match pa.outcome {
+        ParchisOutcome::PlayerWin => c.accent.alpha(if c.dark { 0.18 } else { 0.12 }),
+        ParchisOutcome::BotWin => bot_col.alpha(if c.dark { 0.18 } else { 0.12 }),
+        ParchisOutcome::Ongoing => c.card,
+    };
+    ui.p.fill(quip_box, 12.0, quip_bg);
+    if let Some(col) = win_col {
+        ui.p.stroke(quip_box, 12.0, 1.0, col.alpha(0.42));
+    }
+    let quip_text = if pa.quip.is_empty() { tr("Play Parchís") } else { pa.quip.as_str() };
+    let quip_w = (quip_box.w - 22.0).max(80.0);
+    let quip_weight = if pa.outcome != ParchisOutcome::Ongoing { 600 } else { 500 };
+    let quip_h = ui.p.shared().measure(quip_text, 11.5, quip_weight, Some(quip_w)).1.ceil().min(quip_box.h - 4.0);
+    let inner_q = rect(quip_box.x + 11.0, quip_box.cy() - quip_h * 0.5, quip_w, quip_h);
+    ui.p.text(quip_text, inner_q, smooth_compose::TextStyle { size: 11.5, weight: quip_weight, align: smooth_compose::Align::Center, color: c.text, wrap: true });
+
+    // 2. Top 3-column bar: [You · goals/4]  [Live Interactive Single Die]  [Bot · goals/4].
+    let top_row = a.cut_top(38.0);
+    a.cut_top(5.0);
+    let (pg, bg_cnt) = pa.goal_counts();
+    let sgap = 8.0;
+    let sw = ((top_row.w - sgap * 2.0) / 3.0).floor();
+    let left_card = rect(top_row.x, top_row.y, sw, top_row.h);
+    let mid_card = rect(top_row.x + sw + sgap, top_row.y, sw, top_row.h);
+    let right_card = rect(top_row.x + (sw + sgap) * 2.0, top_row.y, top_row.right() - (top_row.x + (sw + sgap) * 2.0), top_row.h);
+
+    let p_active = pa.outcome == ParchisOutcome::PlayerWin || (pa.outcome == ParchisOutcome::Ongoing && pa.turn == ParchisSide::Player);
+    ui.p.fill(left_card, 11.0, if p_active { c.accent.alpha(if c.dark { 0.18 } else { 0.13 }) } else { c.well });
+    if p_active {
+        ui.p.stroke(left_card, 11.0, 1.0, c.accent.alpha(0.45));
+    }
+    ui.center(&pa.score.wins.to_string(), rect(left_card.x, left_card.y + 2.0, left_card.w, 18.0), 14.0, 700, if pa.score.wins > 0 || p_active { c.accent } else { c.text });
+    ui.center(&format!("{} · {pg}/4", tr("You")), rect(left_card.x, left_card.y + 20.0, left_card.w, 15.0), 10.5, 500, c.dim);
+
+    // Center interactive Die card!
+    let can_roll = pa.can_player_roll();
+    let die_border = if can_roll {
+        c.accent
+    } else if pa.bonus_steps.is_some() {
+        gold
+    } else if pa.turn == ParchisSide::Bot && pa.outcome == ParchisOutcome::Ongoing {
+        bot_col.alpha(0.60)
+    } else {
+        c.line
+    };
+    ui.p.fill(mid_card, 11.0, if can_roll { c.accent.alpha(if c.dark { 0.20 } else { 0.14 }) } else { c.well });
+    ui.p.stroke(mid_card, 11.0, if can_roll || pa.bonus_steps.is_some() { 1.4 } else { 1.0 }, die_border);
+
+    if let Some(bonus) = pa.bonus_steps {
+        ui.center(&format!("+{bonus}"), mid_card, 16.0, 700, gold);
+    } else {
+        let die_box = rect(mid_card.x + 12.0, mid_card.cy() - 12.0, 24.0, 24.0);
+        let die_bg = if c.dark { rgb(0xf8fafc) } else { Color::WHITE };
+        let pip_col = if pa.turn == ParchisSide::Bot { rgb(0xbe123c) } else { rgb(0x0f172a) };
+        ui.p.fill(die_box, 5.5, die_bg);
+        ui.p.stroke(die_box, 5.5, 1.0, Color::BLACK.alpha(0.25));
+        draw_die_pips(ui, die_box, pa.die, pip_col);
+        let txt_r = rect(die_box.right() + 4.0, mid_card.y, (mid_card.right() - die_box.right() - 8.0).max(20.0), mid_card.h);
+        let die_lbl = if can_roll {
+            tr("Roll").to_string()
+        } else if pa.six_as_twelve && pa.phase == ParchisPhase::ChooseMove {
+            "→ 12".to_string()
+        } else {
+            format!("{}", pa.die)
+        };
+        ui.center(&die_lbl, txt_r, 12.0, 700, if can_roll { c.accent } else { c.text });
+    }
+    if can_roll {
+        ui.spot(mid_card, tr("Roll"), 11.0, Act::CompanionParchisRoll);
+    }
+
+    let b_active = pa.outcome == ParchisOutcome::BotWin || (pa.outcome == ParchisOutcome::Ongoing && pa.turn == ParchisSide::Bot);
+    ui.p.fill(right_card, 11.0, if b_active { bot_col.alpha(if c.dark { 0.18 } else { 0.13 }) } else { c.well });
+    if b_active {
+        ui.p.stroke(right_card, 11.0, 1.0, bot_col.alpha(0.45));
+    }
+    ui.center(&pa.score.losses.to_string(), rect(right_card.x, right_card.y + 2.0, right_card.w, 18.0), 14.0, 700, if pa.score.losses > 0 || b_active { bot_col } else { c.text });
+    ui.center(&format!("{} · {bg_cnt}/4", tr("Bot")), rect(right_card.x, right_card.y + 20.0, right_card.w, 15.0), 10.5, 500, c.dim);
+
+    // 3. Bottom footer actions (Rematch / New round + Reset score + Chat — Roll stays exclusively on the Die above).
+    let mut foot = a.cut_bottom(34.0);
+    a.cut_bottom(5.0);
+    let chat_label = tr("Chat");
+    let chat_w = (ui.p.measure(chat_label, 12.0, 600).ceil() + 34.0).clamp(72.0, 118.0);
+    let chat_r = foot.cut_right(chat_w);
+    foot.cut_right(8.0);
+    ui.button(chat_r, Some(g::MESSAGE), chat_label, Kind::Normal, Act::CompanionMode(CompanionMode::Chat));
+    if pa.score.total() > 0 {
+        let reset_r = foot.cut_right(34.0);
+        foot.cut_right(8.0);
+        ui.p.fill(reset_r, 11.0, c.track);
+        ui.icon_button(reset_r, g::REFRESH, tr("Reset score"), Act::CompanionParchisResetScore);
+    }
+    let finished = pa.outcome != ParchisOutcome::Ongoing;
+    let new_label = if finished { tr("Rematch") } else { tr("New round") };
+    ui.button(foot, Some(g::PLAY), new_label, if finished { Kind::Primary } else { Kind::Normal }, Act::CompanionParchisNew);
+
+    // 4. Authentic 68-square Moroccan Parchís board (22×22 units: H=8, C=6, H=8).
+    let step = (a.h.min(a.w) / 22.0).floor().clamp(9.0, 12.0);
+    let side = step * 22.0;
+    let board = a.center(side, side);
+    let frame = board.inset(-4.0, -4.0);
+    ui.p.fill(frame, 12.0, c.well);
+    ui.p.stroke(frame, 12.0, 1.0, win_col.map_or(c.line, |col| col.alpha(0.55)));
+
+    let h = step * 8.0;
+    let lane = step * 2.0;
+    let c_sz = lane * 3.0;
+    let cell_bg = if c.dark { rgb(0x1f2735) } else { rgb(0xf1f5f9) };
+    let cell_line = if c.dark { rgb(0x303b4f) } else { rgb(0xcbd5e1) };
+    let safe_bg = if c.dark { rgb(0x333f54) } else { rgb(0xdbe4ef) };
+    let inactive_yellow = rgb(0xeab308);
+    let inactive_green = rgb(0x22c55e);
+
+    // 4a. Draw the 4 Corner Houses (Top-Left Bot active, Bottom-Right Player active, Top-Right & Bottom-Left dimmed inactive).
+    let tl_house = rect(board.x, board.y, h, h).inset(2.0, 2.0);
+    let tr_house = rect(board.x + h + c_sz, board.y, h, h).inset(2.0, 2.0);
+    let bl_house = rect(board.x, board.y + h + c_sz, h, h).inset(2.0, 2.0);
+    let br_house = rect(board.x + h + c_sz, board.y + h + c_sz, h, h).inset(2.0, 2.0);
+
+    // Inactive houses: visible classic Parchís colors but clearly dimmed & crossed off.
+    for (hr, col) in [(tr_house, inactive_yellow), (bl_house, inactive_green)] {
+        ui.p.fill(hr, 8.0, col.alpha(if c.dark { 0.11 } else { 0.16 }));
+        ui.p.stroke(hr, 8.0, 1.0, col.alpha(0.24));
+        let xi = hr.inset(12.0, 12.0);
+        ui.p.line(xi.x, xi.y, xi.right(), xi.bottom(), 1.4, col.alpha(0.26));
+        ui.p.line(xi.right(), xi.y, xi.x, xi.bottom(), 1.4, col.alpha(0.26));
+    }
+
+    // Active Bot house (Top-Left) & Player house (Bottom-Right).
+    for (hr, col, is_player) in [(tl_house, bot_col, false), (br_house, c.accent, true)] {
+        ui.p.fill(hr, 8.0, col.alpha(if c.dark { 0.22 } else { 0.18 }));
+        ui.p.stroke(hr, 8.0, 1.4, col.alpha(0.65));
+        let inner_h = hr.inset(10.0, 10.0);
+        ui.p.fill(inner_h, 6.0, if c.dark { rgb(0x131822).alpha(0.88) } else { Color::WHITE.alpha(0.82) });
+        let slot_r = (step * 0.62).clamp(5.0, 7.5);
+        let qx = inner_h.w * 0.27;
+        let qy = inner_h.h * 0.27;
+        let offsets = [(-qx, -qy), (qx, -qy), (-qx, qy), (qx, qy)];
+        let side_idx = if is_player { 0 } else { 1 };
+        for (pi, &(ox, oy)) in offsets.iter().enumerate() {
+            let (px, py) = (inner_h.cx() + ox, inner_h.cy() + oy);
+            ui.p.circle(px, py, slot_r, col.alpha(0.18));
+            ui.p.ring(px, py, slot_r, 1.0, 1.0, col.alpha(0.40), col.alpha(0.40));
+            if pa.pawns[side_idx][pi] == PawnPos::Nest {
+                let movable = is_player && pa.can_player_pick(pi);
+                draw_parchis_pawn(ui, px, py, slot_r * 0.88, col, movable, gold);
+                if movable {
+                    ui.spot(rect(px - slot_r - 3.0, py - slot_r - 3.0, (slot_r + 3.0) * 2.0, (slot_r + 3.0) * 2.0), &format!("Parchis nest {pi}"), 8.0, Act::CompanionParchisPick(pi));
+                }
+            }
+        }
+    }
+
+    // 4b. Draw the 68 outer track squares.
+    for sq in 0..TRACK_LEN {
+        let (sr, _) = parchis_outer_rect(board, step, sq);
+        let bg = if sq == PLAYER_START {
+            c.accent.alpha(if c.dark { 0.42 } else { 0.34 })
+        } else if sq == BOT_START {
+            bot_col.alpha(if c.dark { 0.42 } else { 0.34 })
+        } else if sq == 0 {
+            inactive_green.alpha(if c.dark { 0.16 } else { 0.22 })
+        } else if sq == 34 {
+            inactive_yellow.alpha(if c.dark { 0.16 } else { 0.22 })
+        } else if parchis_safe(sq) {
+            safe_bg
+        } else {
+            cell_bg
+        };
+        ui.p.fill(sr, 1.0, bg);
+        ui.p.stroke(sr, 1.0, 0.7, cell_line);
+        if parchis_safe(sq) && sq != PLAYER_START && sq != BOT_START && sq != 0 && sq != 34 {
+            ui.p.text_mono(
+                "\u{2605}\u{FE0E}",
+                sr,
+                smooth_compose::TextStyle { size: (step * 0.78).clamp(7.5, 9.5), weight: 600, align: smooth_compose::Align::Center, color: c.dim.alpha(0.65), wrap: false },
+            );
+        }
+    }
+
+    // 4c. Draw the 4 Home-Stretch colored lanes (Player bottom active, Bot top active, Left/Right dimmed inactive).
+    for lane_step in 0..HOME_LEN as u8 {
+        let pr = parchis_home_rect(board, step, ParchisSide::Player, lane_step);
+        ui.p.fill(pr, 1.0, c.accent.alpha(if c.dark { 0.32 } else { 0.26 }));
+        ui.p.stroke(pr, 1.0, 0.7, c.accent.alpha(0.45));
+
+        let br = parchis_home_rect(board, step, ParchisSide::Bot, lane_step);
+        ui.p.fill(br, 1.0, bot_col.alpha(if c.dark { 0.32 } else { 0.26 }));
+        ui.p.stroke(br, 1.0, 0.7, bot_col.alpha(0.45));
+
+        let lr = rect(board.x + (lane_step as usize + 1) as f32 * step, board.y + h + lane, step, lane);
+        ui.p.fill(lr, 1.0, inactive_green.alpha(if c.dark { 0.12 } else { 0.16 }));
+        ui.p.stroke(lr, 1.0, 0.6, cell_line.alpha(0.6));
+
+        let rr = rect(board.x + h + c_sz + (6 - lane_step as usize) as f32 * step, board.y + h + lane, step, lane);
+        ui.p.fill(rr, 1.0, inactive_yellow.alpha(if c.dark { 0.12 } else { 0.16 }));
+        ui.p.stroke(rr, 1.0, 0.6, cell_line.alpha(0.6));
+    }
+
+    // 4d. Draw Center Goal area with 4 quadrant bands + finished pieces!
+    let center = rect(board.x + h, board.y + h, c_sz, c_sz);
+    ui.p.fill(center, 4.0, c.card);
+    let band = (c_sz * 0.30).floor();
+    ui.p.fill(rect(center.x + 2.0, center.y + 2.0, center.w - 4.0, band), 3.0, bot_col.alpha(if c.dark { 0.30 } else { 0.24 }));
+    ui.p.fill(rect(center.x + 2.0, center.bottom() - band - 2.0, center.w - 4.0, band), 3.0, c.accent.alpha(if c.dark { 0.30 } else { 0.24 }));
+    ui.p.fill(rect(center.x + 2.0, center.y + band + 2.0, band * 0.7, center.h - band * 2.0 - 4.0), 2.0, inactive_green.alpha(0.14));
+    ui.p.fill(rect(center.right() - band * 0.7 - 2.0, center.y + band + 2.0, band * 0.7, center.h - band * 2.0 - 4.0), 2.0, inactive_yellow.alpha(0.14));
+    ui.p.stroke(center, 4.0, 1.2, cell_line);
+    ui.p.text_mono(
+        "\u{2605}\u{FE0E}",
+        center,
+        smooth_compose::TextStyle { size: (step * 1.15).clamp(11.0, 14.0), weight: 700, align: smooth_compose::Align::Center, color: gold.alpha(0.75), wrap: false },
+    );
+    // Draw pawns that reached Goal inside top (Bot) and bottom (Player) goal bands.
+    let goal_r = (step * 0.34).clamp(3.2, 4.2);
+    for (gi, is_p) in (0..pg).map(|i| (i, true)).chain((0..bg_cnt).map(|i| (i, false))) {
+        let gx = center.cx() + (gi as f32 - 1.5) * (goal_r * 2.5);
+        let gy = if is_p { center.bottom() - band * 0.5 - 2.0 } else { center.y + band * 0.5 + 2.0 };
+        draw_parchis_pawn(ui, gx, gy, goal_r, if is_p { c.accent } else { bot_col }, false, gold);
+    }
+
+    // 4e. Draw subtle destination hints for Player's legal moves during ChooseMove.
+    if pa.turn == ParchisSide::Player && pa.phase == ParchisPhase::ChooseMove && !pa.bot_thinking {
+        for mv in &pa.legal {
+            let dst_r = match mv.dest {
+                PawnPos::Track(_) => parchis_outer_rect(board, step, mv.dest.outer_square(ParchisSide::Player).unwrap()).0,
+                PawnPos::Home(l) => parchis_home_rect(board, step, ParchisSide::Player, l),
+                PawnPos::Goal => rect(center.x + 2.0, center.bottom() - band - 2.0, center.w - 4.0, band),
+                PawnPos::Nest => continue,
+            };
+            if mv.captures.is_some() {
+                ui.p.ring(dst_r.cx(), dst_r.cy(), (step * 0.55).clamp(5.0, 6.8), 1.8, 1.0, gold, gold);
+            } else {
+                ui.p.circle(dst_r.cx(), dst_r.cy(), (step * 0.24).clamp(2.2, 3.0), gold.alpha(0.85));
+            }
+            // Clicking a unique destination also moves that pawn immediately!
+            let matching: usize = pa.legal.iter().filter(|m| m.dest == mv.dest).count();
+            if matching == 1 {
+                ui.spot(dst_r.inset(-2.0, -2.0), &format!("Parchis dst {}", mv.pawn), 4.0, Act::CompanionParchisPick(mv.pawn));
+            }
+        }
+    }
+
+    // 4f. Draw all active pawns on the 68 outer track squares (supporting 2-pawn side-by-side blockades/safe sharing).
+    let pawn_r = (step * 0.42).clamp(4.0, 5.2);
+    for sq in 0..TRACK_LEN {
+        let mut here: Vec<(ParchisSide, usize)> = Vec::new();
+        for (pi, &pos) in pa.pawns[0].iter().enumerate() {
+            if pos.outer_square(ParchisSide::Player) == Some(sq) {
+                here.push((ParchisSide::Player, pi));
+            }
+        }
+        for (pi, &pos) in pa.pawns[1].iter().enumerate() {
+            if pos.outer_square(ParchisSide::Bot) == Some(sq) {
+                here.push((ParchisSide::Bot, pi));
+            }
+        }
+        if here.is_empty() {
+            continue;
+        }
+        let (sr, vertical_arm) = parchis_outer_rect(board, step, sq);
+        let spread = (step * 0.48).clamp(4.2, 5.8);
+        for (slot, &(side, pi)) in here.iter().enumerate() {
+            let offset = if here.len() == 1 {
+                0.0
+            } else if slot == 0 {
+                -spread
+            } else {
+                spread
+            };
+            let (px, py) = if vertical_arm { (sr.cx() + offset, sr.cy()) } else { (sr.cx(), sr.cy() + offset) };
+            let col = if side == ParchisSide::Player { c.accent } else { bot_col };
+            let movable = side == ParchisSide::Player && pa.can_player_pick(pi);
+            draw_parchis_pawn(ui, px, py, pawn_r, col, movable, gold);
+            if movable {
+                ui.spot(rect(px - pawn_r - 4.0, py - pawn_r - 4.0, (pawn_r + 4.0) * 2.0, (pawn_r + 4.0) * 2.0), &format!("Parchis pick {pi}"), 8.0, Act::CompanionParchisPick(pi));
+            }
+        }
+    }
+
+    // 4g. Draw pawns inside private Home-Stretch lanes (0..7).
+    for (side_idx, side) in [(0usize, ParchisSide::Player), (1usize, ParchisSide::Bot)] {
+        for lane_step in 0..HOME_LEN as u8 {
+            let here: Vec<usize> = pa.pawns[side_idx].iter().enumerate().filter_map(|(pi, &pos)| (pos == PawnPos::Home(lane_step)).then_some(pi)).collect();
+            if here.is_empty() {
+                continue;
+            }
+            let sr = parchis_home_rect(board, step, side, lane_step);
+            let spread = (step * 0.46).clamp(4.0, 5.5);
+            for (slot, &pi) in here.iter().enumerate() {
+                let offset = if here.len() == 1 { 0.0 } else { (slot as f32 - (here.len() as f32 - 1.0) * 0.5) * spread * 1.4 };
+                let (px, py) = (sr.cx() + offset, sr.cy());
+                let col = if side == ParchisSide::Player { c.accent } else { bot_col };
+                let movable = side == ParchisSide::Player && pa.can_player_pick(pi);
+                draw_parchis_pawn(ui, px, py, pawn_r, col, movable, gold);
+                if movable {
+                    ui.spot(rect(px - pawn_r - 4.0, py - pawn_r - 4.0, (pawn_r + 4.0) * 2.0, (pawn_r + 4.0) * 2.0), &format!("Parchis home {pi}"), 8.0, Act::CompanionParchisPick(pi));
+                }
+            }
+        }
+    }
+}
+
+/// Draws a crisp circular Parchís token with drop shadow, inner highlight ring, and optional golden movable halo.
+fn draw_parchis_pawn(ui: &mut Ui, cx: f32, cy: f32, r: f32, col: Color, movable: bool, gold: Color) {
+    if movable {
+        ui.p.circle(cx, cy, r + 2.6, gold.alpha(0.32));
+        ui.p.ring(cx, cy, r + 2.0, 1.5, 1.0, gold, gold);
+    }
+    ui.p.circle(cx, cy + 0.8, r + 0.6, Color::BLACK.alpha(0.45));
+    ui.p.circle(cx, cy, r, col);
+    ui.p.ring(cx, cy, r * 0.62, 1.0, 1.0, Color::WHITE.alpha(0.42), Color::WHITE.alpha(0.42));
 }

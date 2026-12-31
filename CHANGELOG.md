@@ -3,6 +3,22 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.0
+
+### New
+
+- **AI Companion & Offline Desktop Agent**: Living OLED robot island with organic eye animations, reaction stickers, mouse tracking, focus/Pomodoro reactions, and a dedicated **Companion** page in Settings. Supports built-in offline commands (unit/color conversions, timers, system controls, app launching, bilingual knowledge base) as well as Ollama, Gemini, and OpenAI-compatible models.
+- **Floating & Stream-Safe HUD Mode**: Float the Companion and its linked chat window anywhere on screen, keep it always on top without stealing focus, hide it from screen capture/streaming, or switch on Click-Through HUD mode with focus-free keyboard typing (`Ctrl+Shift+Alt+I`), nudging, and scrolling.
+- **Companion Games Hub**: Open **Play games** from the Companion menu or header to browse a scrollable games library with custom icons and saved scores — **XO**, **Dual Snake** (wrap-around arena with focus-free arrow controls), **Moroccan 8×8 Dama** (mandatory majority captures and flying kings), **8×8 Chess** (full FIDE rules, monochrome accent pieces, and lightweight Alpha-Beta AI), and **Moroccan Parchís** (68-square 1-die board, `6 → 12` when all pieces are out, `+20`/`+10` bonuses, blockades, and triple-6 rule). All turn-based games alternate who opens first and use 0% idle CPU.
+- **Taskbar & Desktop Enhancements**: Dock and Full-width bar styles, multi-adapter Wi-Fi selector, Virtual Desktops bar button toggle with spring-loaded drag-and-drop, parallel multi-monitor brightness slider with live percentage hints, Always-on-Top window pinning, and Settings export/import.
+
+### Fixed
+
+- Reaction stickers now stay visible above the Companion panel in both docked and floating modes.
+- Apps and background tray icons can still be rearranged even when **Lock the layout** is turned on.
+- Recycle Bin and overflow buttons magnify smoothly alongside apps on the Apps island.
+- Restored fullscreen game Start-wake protection, default toast suppression, sleek window previews, and clean icon rendering.
+
 ## 0.7.1
 
 ### Fixed

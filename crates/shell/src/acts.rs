@@ -403,14 +403,23 @@ impl App {
                 self.set(move |c| c.companion.model = model);
             }
             Act::CompanionMode(mode) => self.companion_set_mode(mode),
-            Act::CompanionGameXo => self.companion_open_xo(),
-            Act::CompanionGameSnake => self.companion_open_snake(),
+            Act::CompanionOpenGames => self.companion_open_games(),
             Act::CompanionXoPlay(idx) => self.companion_xo_play(idx),
             Act::CompanionXoNew => self.companion_xo_new(),
             Act::CompanionXoResetScore => self.companion_xo_reset_score(),
             Act::CompanionSnakeToggle => self.companion_snake_toggle(),
             Act::CompanionSnakeNew => self.companion_snake_new(),
             Act::CompanionSnakeResetScore => self.companion_snake_reset_score(),
+            Act::CompanionDamaClick(sq) => self.companion_dama_click(sq),
+            Act::CompanionDamaNew => self.companion_dama_new(),
+            Act::CompanionDamaResetScore => self.companion_dama_reset_score(),
+            Act::CompanionChessClick(sq) => self.companion_chess_click(sq),
+            Act::CompanionChessNew => self.companion_chess_new(),
+            Act::CompanionChessResetScore => self.companion_chess_reset_score(),
+            Act::CompanionParchisRoll => self.companion_parchis_roll(),
+            Act::CompanionParchisPick(p) => self.companion_parchis_pick(p),
+            Act::CompanionParchisNew => self.companion_parchis_new(),
+            Act::CompanionParchisResetScore => self.companion_parchis_reset_score(),
             Act::CopyText => {
                 self.close(false);
                 crate::pick::text_region(&self.link, smooth_core::i18n::language_code().to_string(), self.st.pal.accent);

@@ -1409,6 +1409,129 @@ impl Companion {
         }
     }
 
+    /// Applies an expressive Companion reaction during 8×8 Dama. Returns the reset delay in milliseconds.
+    pub fn on_dama_reaction(&mut self, reaction: crate::dama::DamaReaction, gaze: (f32, f32), stickers: bool) -> u64 {
+        use crate::dama::DamaReaction;
+        self.asleep = false;
+        self.blink_step = 0;
+        self.dizzy_step = 0;
+        self.dance_step = 0;
+        self.weather_step = 0;
+        self.speak_step = 0;
+        self.idle_anim_step = 0;
+        self.shiver_step = 0;
+        self.target_gaze = (gaze.0.clamp(-1.0, 1.0), gaze.1.clamp(-1.0, 1.0));
+        match reaction {
+            DamaReaction::Thinking => {
+                self.thinking = true;
+                self.think_step = 0;
+                self.mood = Mood::Thinking;
+                self.sticker = None;
+                1400
+            }
+            DamaReaction::Nervous => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Nervous;
+                self.idle_anim_step = 28;
+                self.shiver_step = 6;
+                self.sticker = (stickers && (self.next_rand() % 100) < 55).then_some(Sticker::Alert);
+                2200
+            }
+            DamaReaction::Smug => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Wink;
+                self.sticker = (stickers && (self.next_rand() % 100) < 60).then_some(Sticker::Sparkle);
+                1800
+            }
+            DamaReaction::Surprised => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Surprised;
+                self.sticker = None;
+                1500
+            }
+            DamaReaction::Impressed => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Happy;
+                self.idle_anim_step = 18;
+                self.sticker = (stickers && (self.next_rand() % 100) < 35).then_some(Sticker::Sparkle);
+                1600
+            }
+            DamaReaction::BotWin => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Celebrate;
+                self.idle_anim_step = 48;
+                self.target_gaze = (0.0, -0.10);
+                self.sticker = stickers.then_some(Sticker::Party);
+                3200
+            }
+            DamaReaction::PlayerWin => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Sad;
+                self.idle_anim_step = 36;
+                self.target_gaze = (0.0, 0.25);
+                self.sticker = None;
+                3000
+            }
+            DamaReaction::Draw => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Curious;
+                self.target_gaze = (if (self.next_rand() & 1) == 0 { -0.45 } else { 0.45 }, -0.05);
+                self.sticker = None;
+                2200
+            }
+            DamaReaction::Calm => {
+                self.thinking = false;
+                self.think_step = 0;
+                self.mood = Mood::Calm;
+                self.sticker = None;
+                if (self.next_rand() % 100) < 40 {
+                    self.start_blink(false);
+                }
+                1100
+            }
+        }
+    }
+
+    /// Applies an expressive Companion reaction during 8×8 Chess. Returns the reset delay in ms.
+    pub fn on_chess_reaction(&mut self, reaction: crate::chess::ChessReaction, gaze: (f32, f32), stickers: bool) -> u64 {
+        use crate::chess::ChessReaction;
+        let mapped = match reaction {
+            ChessReaction::Calm => crate::dama::DamaReaction::Calm,
+            ChessReaction::Thinking => crate::dama::DamaReaction::Thinking,
+            ChessReaction::Nervous => crate::dama::DamaReaction::Nervous,
+            ChessReaction::Smug => crate::dama::DamaReaction::Smug,
+            ChessReaction::Surprised => crate::dama::DamaReaction::Surprised,
+            ChessReaction::Impressed => crate::dama::DamaReaction::Impressed,
+            ChessReaction::PlayerWin => crate::dama::DamaReaction::PlayerWin,
+            ChessReaction::BotWin => crate::dama::DamaReaction::BotWin,
+            ChessReaction::Draw => crate::dama::DamaReaction::Draw,
+        };
+        self.on_dama_reaction(mapped, gaze, stickers)
+    }
+
+    /// Applies an expressive Companion reaction during Moroccan Parchís. Returns the reset delay in ms.
+    pub fn on_parchis_reaction(&mut self, reaction: crate::parchis::ParchisReaction, gaze: (f32, f32), stickers: bool) -> u64 {
+        use crate::parchis::ParchisReaction;
+        let mapped = match reaction {
+            ParchisReaction::Calm => crate::dama::DamaReaction::Calm,
+            ParchisReaction::Thinking => crate::dama::DamaReaction::Thinking,
+            ParchisReaction::Excited => crate::dama::DamaReaction::Impressed,
+            ParchisReaction::Nervous => crate::dama::DamaReaction::Nervous,
+            ParchisReaction::Smug => crate::dama::DamaReaction::Smug,
+            ParchisReaction::Surprised => crate::dama::DamaReaction::Surprised,
+            ParchisReaction::PlayerWin => crate::dama::DamaReaction::PlayerWin,
+            ParchisReaction::BotWin => crate::dama::DamaReaction::BotWin,
+        };
+        self.on_dama_reaction(mapped, gaze, stickers)
+    }
+
     /// Triggers a transient contextual reaction (e.g. music started, notification arrived, text copied).
     pub fn react(&mut self, mood: Mood, sticker: Option<Sticker>, stickers: bool) {
         if self.is_busy() {

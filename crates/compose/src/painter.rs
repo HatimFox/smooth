@@ -557,13 +557,17 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
-        self.text_with_rtl(s, a, t, self.mirrored && reads_rtl(s));
+        self.text_with_opts(s, a, t, self.mirrored && reads_rtl(s), true);
     }
     /// Right-to-left text (Arabic / Hebrew) with proper RTL reading direction even in an LTR interface.
     pub fn text_rtl(&self, s: &str, a: Rect, t: TextStyle) {
-        self.text_with_rtl(s, a, t, true);
+        self.text_with_opts(s, a, t, true, true);
     }
-    fn text_with_rtl(&self, s: &str, a: Rect, t: TextStyle, rtl: bool) {
+    /// Monochrome text (disables color-emoji fonts so symbols like chess pawns always take `t.color`).
+    pub fn text_mono(&self, s: &str, a: Rect, t: TextStyle) {
+        self.text_with_opts(s, a, t, false, false);
+    }
+    fn text_with_opts(&self, s: &str, a: Rect, t: TextStyle, rtl: bool, color_font: bool) {
         if let Some(cut) = self.gfx.shared.cut.borrow_mut().as_mut() {
             let (w, h) = self.gfx.shared.measured(s, t.size, t.weight, t.wrap.then_some(a.w), self.zero());
             if a.w > 0.0 && if t.wrap { h > a.h + 0.5 } else { w > a.w + 0.05 } {
@@ -590,7 +594,8 @@ impl<'a> Painter<'a> {
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
             // The marks above and below Arabic letters may stick out of a line; its sides are kept by the ellipsis.
             let clip = if rtl && !t.wrap { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_CLIP };
-            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip);
+            let opts = if color_font { D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip } else { clip };
+            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, opts);
         }
     }
     /// What somebody has typed or copied: whole, with the digits it has, and from the side where the layout begins. It is laid

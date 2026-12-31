@@ -826,12 +826,13 @@ impl Overlay {
         }
         let popover = floating(&panel, false);
         let grows = if popover.as_ref().is_some_and(|p| centred(st, &p.what)) { (0.5, 0.5) } else { grow };
-        let sticker_ok = self.shows_island(st, Island::Companion) && (panel.is_none() || (st.cfg.companion.floating && panel.as_ref().is_some_and(|p| p.what == What::Companion)));
+        let sticker_ok = self.shows_island(st, Island::Companion) && (panel.is_none() || panel.as_ref().is_some_and(|p| p.what == What::Companion));
         let sticker = if sticker_ok && menu.is_none() && tip.is_none() && st.cfg.companion.stickers {
             st.companion.sticker.and_then(|s| self.bar.iter().find(|b| b.0 == Island::Companion).map(|b| Panel { what: What::Sticker(s), monitor: self.m.id, from: b.1.rect }))
         } else {
             None
         };
+        let had_pop = self.pop.is_some();
         let slots = [
             (&mut self.pop, popover, grows),
             (&mut self.sheet, sheet, if at_bar { grow } else { (0.5, 0.5) }),
@@ -919,6 +920,15 @@ impl Overlay {
                     self.leaving.push((s, None));
                 }
                 (None, None) => {}
+            }
+        }
+        // Keep an already-open reaction sticker above a newly opened Companion panel.
+        if !had_pop && self.pop.is_some() {
+            if let Some(st_surf) = self.sticker.as_ref() {
+                if let Ok(all) = self.panels.Children() {
+                    let _ = all.Remove(&st_surf.glass.root);
+                    let _ = all.InsertAtTop(&st_surf.glass.root);
+                }
             }
         }
         note(self.haul(st, motion, shown.cargo.as_ref(), dirty));

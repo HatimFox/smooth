@@ -400,8 +400,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             let hide_cap = cfg.hide_from_capture;
             vec![
                 i(g::MESSAGE, tr("Open chat"), Act::Toggle(What::Companion)),
-                i(g::GAMEPAD, tr("Play XO"), Act::CompanionGameXo),
-                i(g::PLAY, tr("Play Snake"), Act::CompanionGameSnake),
+                i(g::GAMEPAD, tr("Play games"), Act::CompanionOpenGames),
                 i(g::BOLT, tr("Say hi"), Act::CompanionPet),
                 None,
                 i(
