@@ -1,6 +1,5 @@
 //! Battery, power modes and plans, screen brightness.
 use crate::Post;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
@@ -11,6 +10,7 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Power::*;
+use windows::Win32::System::SystemServices::{GUID_POWERSCHEME_PERSONALITY, NO_SUBGROUP_GUID};
 use windows::Win32::System::IO::DeviceIoControl;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,27 +49,37 @@ fn powrprof(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
     let h = (*DLL.get_or_init(|| unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok().map(|h| h.0 as isize) }))?;
     unsafe { GetProcAddress(HMODULE(h as _), name) }
 }
+type Read = unsafe extern "system" fn(*mut GUID) -> u32;
+type Write = unsafe extern "system" fn(*const GUID) -> u32;
+/// What reads and writes the mode, belonging together. Newer versions of Windows remember one for the mains and one for
+/// the battery, and what is in effect may be another: reading that would undo every choice in the interface.
+fn modes() -> Option<(Read, Write)> {
+    let own = match ac_plugged().unwrap_or(true) {
+        true => (s!("PowerGetUserConfiguredACPowerMode"), s!("PowerSetUserConfiguredACPowerMode")),
+        false => (s!("PowerGetUserConfiguredDCPowerMode"), s!("PowerSetUserConfiguredDCPowerMode")),
+    };
+    let set = s!("PowerSetActiveOverlayScheme");
+    [own, (s!("PowerGetActualOverlayScheme"), set), (s!("PowerGetEffectiveOverlayScheme"), set)].into_iter().find_map(|(get, set)| unsafe {
+        Some((std::mem::transmute::<unsafe extern "system" fn() -> isize, Read>(powrprof(get)?), std::mem::transmute::<unsafe extern "system" fn() -> isize, Write>(powrprof(set)?)))
+    })
+}
 /// The slider in Windows' power settings. `None` when the current plan has no modes.
 pub fn mode() -> Option<Mode> {
-    unsafe {
-        let f: unsafe extern "system" fn(*mut GUID) -> u32 = std::mem::transmute(powrprof(s!("PowerGetEffectiveOverlayScheme"))?);
-        let mut g = GUID::zeroed();
-        (f(&mut g) == 0).then_some(match g {
-            EFFICIENCY => Mode::Efficiency,
-            BEST | BETTER => Mode::Performance,
-            _ => Mode::Balanced,
-        })
-    }
+    let mut g = GUID::zeroed();
+    (active_plan().is_none_or(|p| has_modes(&p)) && unsafe { modes()?.0(&mut g) } == 0).then_some(match g {
+        EFFICIENCY => Mode::Efficiency,
+        BEST | BETTER => Mode::Performance,
+        _ => Mode::Balanced,
+    })
 }
 fn set_mode(m: Mode) {
-    unsafe {
-        let Some(f) = powrprof(s!("PowerSetActiveOverlayScheme")) else { return };
-        let f: unsafe extern "system" fn(*const GUID) -> u32 = std::mem::transmute(f);
-        f(&match m {
-            Mode::Efficiency => EFFICIENCY,
-            Mode::Balanced => GUID::zeroed(),
-            Mode::Performance => BEST,
-        });
+    let g = match m {
+        Mode::Efficiency => EFFICIENCY,
+        Mode::Balanced => GUID::zeroed(),
+        Mode::Performance => BEST,
+    };
+    if let Some((_, write)) = modes() {
+        unsafe { write(&g) };
     }
 }
 
@@ -79,16 +89,27 @@ pub struct Plan {
     pub name: String,
     pub active: bool,
 }
-pub fn plans() -> Vec<Plan> {
+fn active_plan() -> Option<GUID> {
     unsafe {
         let mut p = std::ptr::null_mut();
-        let active = if PowerGetActiveScheme(None, &mut p).is_ok() && !p.is_null() {
-            let g = *p;
-            let _ = LocalFree(Some(HLOCAL(p as _)));
-            g
-        } else {
-            GUID::zeroed()
-        };
+        if PowerGetActiveScheme(None, &mut p).is_err() || p.is_null() {
+            return None;
+        }
+        let g = *p;
+        let _ = LocalFree(Some(HLOCAL(p as _)));
+        Some(g)
+    }
+}
+/// Every plan is of one of three kinds, also those of its maker: saving, fast or balanced. Only the last has modes, but
+/// asked for the mode of another one Windows says "balanced".
+fn has_modes(plan: &GUID) -> bool {
+    let mut kind = 2;
+    let _ = unsafe { PowerReadACValueIndex(None, Some(plan), Some(&NO_SUBGROUP_GUID), Some(&GUID_POWERSCHEME_PERSONALITY), &mut kind) };
+    kind == 2
+}
+pub fn plans() -> Vec<Plan> {
+    unsafe {
+        let active = active_plan();
         let mut out = vec![];
         for i in 0.. {
             let (mut g, mut n) = (GUID::zeroed(), 16u32);
@@ -97,7 +118,7 @@ pub fn plans() -> Vec<Plan> {
             }
             let (mut b, mut n) = ([0u16; 256], 512u32);
             if PowerReadFriendlyName(None, Some(&g), None, None, Some(b.as_mut_ptr() as _), &mut n).is_ok() {
-                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: g == active });
+                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: Some(g) == active });
             }
         }
         out
@@ -148,9 +169,8 @@ pub struct Screen {
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
     Refresh,
-    /// Lightweight check of the built-in laptop panel after Windows shows its OSD bubble.
-    CheckPanel,
     Set(isize, f32),
+    /// Adjust every controllable monitor together to `level`.
     SetAll(f32),
 }
 
@@ -197,29 +217,14 @@ fn panel(set: Option<f32>) -> Option<f32> {
         r
     }
 }
-/// Read brightness and bounds of a monitor on a cable, through DDC/CI.
-fn external_read(m: isize) -> Option<(f32, (u32, u32))> {
-    unsafe {
-        let m = HMONITOR(m as _);
-        let mut n = 0;
-        GetNumberOfPhysicalMonitorsFromHMONITOR(m, &mut n).ok()?;
-        let mut v = vec![PHYSICAL_MONITOR::default(); n as usize];
-        GetPhysicalMonitorsFromHMONITOR(m, &mut v).ok()?;
-        let mut out = None;
-        for p in &v {
-            let (mut lo, mut now, mut hi) = (0, 0, 0);
-            if GetMonitorBrightness(p.hPhysicalMonitor, &mut lo, &mut now, &mut hi) != 0 && hi > lo {
-                out = Some(((now.saturating_sub(lo)) as f32 / (hi - lo) as f32, (lo, hi)));
-            }
-        }
-        let _ = DestroyPhysicalMonitors(&v);
-        out
-    }
+thread_local! {
+    /// The darkest and the brightest of the monitors that were asked.
+    static RANGES: std::cell::RefCell<std::collections::HashMap<isize, (u32, u32)>> = Default::default();
 }
-/// Set brightness of a monitor on a cable, through DDC/CI. Reuses cached bounds when available to avoid an extra I2C read.
-fn external_write(m: isize, level: f32, cached: Option<(u32, u32)>) -> Option<(u32, u32)> {
+/// A monitor on a cable, through DDC/CI. Each call takes tens of milliseconds.
+fn external(id: isize, set: Option<f32>) -> Option<f32> {
     unsafe {
-        let m = HMONITOR(m as _);
+        let m = HMONITOR(id as _);
         let mut n = 0;
         GetNumberOfPhysicalMonitorsFromHMONITOR(m, &mut n).ok()?;
         let mut v = vec![PHYSICAL_MONITOR::default(); n as usize];
@@ -227,18 +232,21 @@ fn external_write(m: isize, level: f32, cached: Option<(u32, u32)>) -> Option<(u
         let mut out = None;
         for p in &v {
             let h = p.hPhysicalMonitor;
-            let mut bounds = cached.filter(|(lo, hi)| hi > lo);
-            if let Some((lo, hi)) = bounds {
-                if SetMonitorBrightness(h, lo + ((hi - lo) as f32 * level).round() as u32) != 0 {
-                    out = Some((lo, hi));
+            // While a slider is dragged there is no time to ask again. Two monitors that show the same can differ.
+            let known = RANGES.with_borrow(|r| r.get(&id).copied()).filter(|_| v.len() == 1);
+            if let Some((x, (lo, hi))) = set.zip(known) {
+                if SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32) != 0 {
+                    out = set;
                     continue;
                 }
-                bounds = None;
             }
-            if bounds.is_none() {
-                let (mut lo, mut _now, mut hi) = (0, 0, 0);
-                if GetMonitorBrightness(h, &mut lo, &mut _now, &mut hi) != 0 && hi > lo && SetMonitorBrightness(h, lo + ((hi - lo) as f32 * level).round() as u32) != 0 {
-                    out = Some((lo, hi));
+            let (mut lo, mut now, mut hi) = (0, 0, 0);
+            if GetMonitorBrightness(h, &mut lo, &mut now, &mut hi) != 0 && hi > lo {
+                out = Some((now.saturating_sub(lo)) as f32 / (hi - lo) as f32);
+                RANGES.with_borrow_mut(|r| r.insert(id, (lo, hi)));
+                if let Some(x) = set {
+                    SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32);
+                    out = set;
                 }
             }
         }
@@ -328,9 +336,8 @@ fn shows_hdr(t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> bool {
         DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.Anonymous.value & 2 != 0
     }
 }
-/// The targets behind a screen on a cable that shows HDR; more than one when it is duplicated.
-fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
-    let Some(screen) = crate::util::monitors().into_iter().find(|s| s.id == m) else { return vec![] };
+/// Which picture goes to which screen.
+fn paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
     unsafe {
         let (mut n, mut k) = (0, 0);
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n, &mut k) != ERROR_SUCCESS {
@@ -341,6 +348,20 @@ fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
             return vec![];
         }
         paths.truncate(n as usize);
+        paths
+    }
+}
+/// Do two screens show the same picture, as a laptop and a projector do?
+pub fn duplicated() -> bool {
+    let paths = paths();
+    let source = |p: &DISPLAYCONFIG_PATH_INFO| (p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart, p.sourceInfo.id);
+    paths.iter().enumerate().any(|(i, p)| paths[..i].iter().any(|q| source(q) == source(p)))
+}
+/// The targets behind a screen on a cable that shows HDR; more than one when it is duplicated.
+fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
+    let Some(screen) = crate::util::monitors().into_iter().find(|s| s.id == m) else { return vec![] };
+    let paths = paths();
+    unsafe {
         let here = |p: &DISPLAYCONFIG_PATH_INFO| {
             let header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -383,174 +404,65 @@ fn hdr(m: isize, set: Option<f32>) -> Option<f32> {
     out
 }
 
-/// Friendly monitor names from EDID, keyed by GDI device name (`\\.\DISPLAY1`).
-fn monitor_names() -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    unsafe {
-        let (mut np, mut nm) = (0, 0);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
-            return out;
-        }
-        let (mut paths, mut modes) = (vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize], vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize]);
-        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
-            return out;
-        }
-        paths.truncate(np as usize);
-        for p in &paths {
-            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-            src.header.adapterId = p.sourceInfo.adapterId;
-            src.header.id = p.sourceInfo.id;
-            if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
-                continue;
-            }
-            let dev = crate::util::text(&src.viewGdiDeviceName);
-            let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-            tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-            tgt.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
-            tgt.header.adapterId = p.targetInfo.adapterId;
-            tgt.header.id = p.targetInfo.id;
-            if DisplayConfigGetDeviceInfo(&mut tgt.header) == 0 {
-                let friendly = crate::util::text(&tgt.monitorFriendlyDeviceName);
-                if !friendly.trim().is_empty() {
-                    out.entry(dev).or_insert_with(|| friendly.trim().to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
 /// The laptop panel is asked as such first; everything else only by way of its own cable, never by way of the panel.
-fn read_level(m: isize, own: Option<isize>) -> Option<(f32, Option<(u32, u32)>)> {
-    (own == Some(m)).then(|| panel(None)).flatten().map(|l| (l, None)).or_else(|| hdr(m, None).map(|l| (l, None))).or_else(|| external_read(m).map(|(l, b)| (l, Some(b))))
-}
-fn write_level(m: isize, own: Option<isize>, v: f32, cached: Option<(u32, u32)>) -> Option<Option<(u32, u32)>> {
-    (own == Some(m)).then(|| panel(Some(v))).flatten().map(|_| None).or_else(|| hdr(m, Some(v)).map(|_| None)).or_else(|| external_write(m, v, cached).map(Some))
+fn level(m: isize, own: Option<isize>, set: Option<f32>) -> Option<f32> {
+    (own == Some(m)).then(|| panel(set)).flatten().or_else(|| hdr(m, set)).or_else(|| external(m, set))
 }
 
-pub fn brightness(post: Post<Vec<Screen>>, panel_post: Post<(Option<isize>, f32)>) -> Sender<Cmd> {
+pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     crate::util::thread("brightness", move || {
         let mut screens: Vec<Screen> = vec![];
-        let mut bounds: HashMap<isize, (u32, u32)> = HashMap::new();
-        let mut last_panel: Option<f32> = panel(None);
-        let mut report = false;
         let own = |all: &[crate::util::Monitor]| own_panel(all, built_in_names().as_deref());
-        let mut next = rx.recv().ok();
-        while let Some(first) = next {
+        while let Ok(first) = rx.recv() {
             // A dragged slider sends many values; only the last one for each screen matters.
-            let (mut look, mut check_panel, mut set_all, mut set) = (false, false, None::<f32>, vec![]);
+            let (mut look, mut set, mut set_all) = (false, vec![], None);
             for c in std::iter::once(first).chain(rx.try_iter()) {
                 match c {
                     Cmd::Refresh => look = true,
-                    Cmd::CheckPanel => check_panel = true,
+                    Cmd::Set(m, v) => {
+                        set_all = None;
+                        set.retain(|s: &(isize, f32)| s.0 != m);
+                        set.push((m, v.clamp(0.0, 1.0)));
+                    }
                     Cmd::SetAll(v) => {
                         set.clear();
                         set_all = Some(v.clamp(0.0, 1.0));
                     }
-                    Cmd::Set(m, v) => {
-                        set.retain(|s: &(isize, f32)| s.0 != m);
-                        set.push((m, v.clamp(0.0, 1.0)));
+                }
+            }
+            if let Some(v) = set_all {
+                let mine = own(&crate::util::monitors());
+                for s in &mut screens {
+                    if level(s.monitor, mine, Some(v)).is_some() {
+                        s.level = v;
                     }
                 }
             }
-            if look || (set_all.is_some() && screens.is_empty()) {
-                report = true;
+            let mine = if set.is_empty() { None } else { own(&crate::util::monitors()) };
+            for (m, v) in set {
+                if level(m, mine, Some(v)).is_some() {
+                    if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
+                        s.level = v;
+                    }
+                }
+            }
+            if look {
                 let all = crate::util::monitors();
                 let mine = own(&all);
-                let names = monitor_names();
-                let found: Vec<_> = std::thread::scope(|s| {
-                    let jobs: Vec<_> = all
-                        .iter()
-                        .map(|m| {
-                            let id = m.id;
-                            let name = names.get(&m.name).cloned().unwrap_or_default();
-                            s.spawn(move || (id, name, read_level(id, mine)))
+                let labels = crate::util::monitor_names();
+                screens = all
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| {
+                        level(m.id, mine, None).map(|level| {
+                            let label = labels.get(&m.name).map(|n| n.label.trim()).filter(|s| !s.is_empty());
+                            let name = label.map(str::to_string).unwrap_or_else(|| format!("Display {}", i + 1));
+                            Screen { monitor: m.id, name, level }
                         })
-                        .collect();
-                    jobs.into_iter().filter_map(|j| j.join().ok()).collect()
-                });
-                screens.clear();
-                bounds.clear();
-                for (id, name, res) in found {
-                    if let Some((level, b)) = res {
-                        if mine == Some(id) {
-                            last_panel = Some(level);
-                        }
-                        screens.push(Screen { monitor: id, name, level });
-                        if let Some(b) = b {
-                            bounds.insert(id, b);
-                        }
-                    }
-                }
-            }
-            if check_panel && set_all.is_none() && set.is_empty() {
-                let mut now = panel(None);
-                // Some ACPI drivers show the Explorer bubble slightly before updating \\.\LCD.
-                if now.is_some() && last_panel.is_some_and(|prev| (prev - now.unwrap()).abs() <= 0.004) {
-                    std::thread::sleep(std::time::Duration::from_millis(45));
-                    now = panel(None);
-                }
-                if let Some(v) = now {
-                    if last_panel.is_none_or(|prev| (prev - v).abs() > 0.004) {
-                        last_panel = Some(v);
-                        let mine = own(&crate::util::monitors());
-                        if let Some(m) = mine {
-                            if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
-                                s.level = v;
-                            }
-                        }
-                        panel_post((mine, v));
-                    }
-                }
-            }
-            let mut targets: Vec<(isize, f32)> = match set_all {
-                Some(v) => screens.iter().map(|s| (s.monitor, v)).collect(),
-                None => vec![],
-            };
-            for (m, v) in set {
-                targets.retain(|s| s.0 != m);
-                targets.push((m, v));
-            }
-            if !targets.is_empty() {
-                let mine = own(&crate::util::monitors());
-                let results: Vec<_> = std::thread::scope(|s| {
-                    let jobs: Vec<_> = targets
-                        .iter()
-                        .map(|&(m, v)| {
-                            let cached = bounds.get(&m).copied();
-                            s.spawn(move || (m, v, write_level(m, mine, v, cached)))
-                        })
-                        .collect();
-                    jobs.into_iter().filter_map(|j| j.join().ok()).collect()
-                });
-                for (m, v, res) in results {
-                    match res {
-                        Some(b) => {
-                            if mine == Some(m) {
-                                last_panel = Some(v);
-                            }
-                            if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
-                                s.level = v;
-                            }
-                            if let Some(b) = b {
-                                bounds.insert(m, b);
-                            }
-                        }
-                        None => {
-                            bounds.remove(&m);
-                        }
-                    }
-                }
-            }
-            next = rx.try_recv().ok();
-            if next.is_none() {
-                if std::mem::take(&mut report) {
-                    post(screens.clone());
-                }
-                next = rx.recv().ok();
+                    })
+                    .collect();
+                post(screens.clone());
             }
         }
     });
@@ -587,6 +499,11 @@ mod tests {
         assert_eq!((panel_level([3, 30, 70], Some(true)), panel_level([3, 30, 70], Some(false)), panel_level([3, 30, 70], None)), (0.3, 0.7, 0.3));
         assert_eq!((panel_level([1, 150, 20], Some(false)), panel_level([2, 20, 255], Some(true))), (1.0, 1.0));
         assert_eq!((panel_level([3, 200, 120], Some(true)), panel_level([3, 200, 120], Some(false)), panel_level([3, 200, 120], None)), (1.0, 1.0, 1.0));
+    }
+    #[test]
+    fn there_is_a_way_to_read_the_mode() {
+        let (read, _) = modes().unwrap();
+        assert_eq!(unsafe { read(&mut GUID::zeroed()) }, 0);
     }
     #[test]
     fn structures_have_the_size_windows_expects() {

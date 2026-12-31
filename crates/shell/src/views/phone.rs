@@ -215,7 +215,19 @@ mod tests {
         let mut st = State::new(Default::default(), look);
         let event = |t: &str| Event { title: t.into(), when: "Today".into(), link: "ms-phone:photos?a".into(), picture: None };
         st.phone = phone::Phone { name: "Pocket 5".into(), events: vec![event("New photo"), event("Ola")], ..Default::default() };
-        let note = |id, aumid: &str, title: &str| Note { id, app: "Chat".into(), aumid: aumid.into(), title: title.into(), body: String::new(), at: 0, face: None, link: None };
+        let note = |id, aumid: &str, title: &str| Note {
+            id,
+            app: "Chat".into(),
+            aumid: aumid.into(),
+            title: title.into(),
+            body: String::new(),
+            at: 0,
+            face: None,
+            click: None,
+            source: None,
+            tray: None,
+            asks: false,
+        };
         st.notes = vec![note(1, "Microsoft.YourPhone_x!YourPhoneNotifications_a", "Ola"), note(2, "Mail", "New photo")];
         st
     }

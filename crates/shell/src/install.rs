@@ -1,7 +1,7 @@
 //! Everything written outside the data folder: starting with Windows, the installed copy, and
 //! the connection to Claude Code. All of it belongs to the current user and can be undone.
 use crate::win::{call, Call};
-use smooth_core::i18n::tr;
+use smooth_core::i18n::{pair, tr};
 use smooth_core::store::write_atomic;
 use smooth_core::APP;
 use smooth_platform::{apps, taskbar, util};
@@ -14,7 +14,7 @@ use windows::core::{w, Error, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Done = windows::core::Result<()>;
@@ -22,8 +22,6 @@ type Done = windows::core::Result<()>;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const APPROVED_ON: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-const AUTOSTART_ARG: &str = "--autostart";
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
 
 fn exe() -> PathBuf {
@@ -33,75 +31,29 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
-/// Strips Windows' verbatim prefix (`\\?\`) so Explorer's `Run` command parser always accepts it.
-fn clean_path(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+/// Whether what stands there still starts something.
+fn starts(entry: &str) -> bool {
+    let there = |p: &str| Path::new(p).is_file();
+    there(&smooth_core::removal::split(entry, there).0)
 }
-
-/// Formats the `HKCU\...\Run` entry for `exe`.
-fn run_command(exe: &Path) -> String {
-    format!("\"{}\" {AUTOSTART_ARG}", clean_path(exe))
-}
-
-/// Extracts the executable path from a `HKCU\...\Run` value (quoted or unquoted, with or without flags).
-fn run_target(cmd: &str) -> Option<&str> {
-    let s = cmd.trim();
-    if let Some(rest) = s.strip_prefix('"') {
-        let end = rest.find('"')?;
-        let path = rest[..end].trim();
-        (!path.is_empty()).then_some(path)
-    } else {
-        let path = s.split_whitespace().next()?;
-        (!path.is_empty()).then_some(path)
-    }
-}
-
-/// Whether a `StartupApproved\Run` binary value allows startup (absent or even status byte like `0x02`/`0x06`).
-fn approved_enabled(bytes: Option<&[u8]>) -> bool {
-    !bytes.is_some_and(|b| b.first().is_some_and(|first| first & 1 != 0))
-}
-
 pub fn autostart() -> bool {
-    if !approved_enabled(util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).as_deref()) {
-        return false;
+    let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
+    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e))
+}
+/// The copy that was to start with Windows is gone or lies elsewhere now: then it is this one. Another copy that is
+/// still there was chosen, and stays.
+pub fn mend_autostart() {
+    if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| !starts(&e)) {
+        let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()));
     }
-    util::reg_text(HKEY_CURRENT_USER, RUN, APP).as_deref().and_then(run_target).is_some_and(|p| Path::new(p).is_file())
 }
 pub fn set_autostart(on: bool) -> Done {
+    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
-        let cmd = run_command(&exe());
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cmd)?;
-        let _ = util::reg_set_bytes(HKEY_CURRENT_USER, APPROVED, APP, &APPROVED_ON);
-        Ok(())
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
     } else {
-        util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
         Ok(())
-    }
-}
-
-/// Heals a stale `Run` entry (e.g. after moving `smooth.exe`) and upgrades legacy entries pointing
-/// to this copy so Windows launches it with `--autostart` and explicit `StartupApproved` approval.
-pub fn sync_autostart() {
-    let approved = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP);
-    if !approved_enabled(approved.as_deref()) {
-        return;
-    }
-    let Some(raw) = util::reg_text(HKEY_CURRENT_USER, RUN, APP) else { return };
-    let cur = exe();
-    if !cur.is_file() {
-        return;
-    }
-    let desired = run_command(&cur);
-    let target = run_target(&raw);
-    let missing = target.is_none_or(|p| !Path::new(p).is_file());
-    let same_exe = target.is_some_and(|p| p.eq_ignore_ascii_case(&clean_path(&cur)));
-    if missing || (same_exe && raw != desired) {
-        let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &desired);
-        let _ = util::reg_set_bytes(HKEY_CURRENT_USER, APPROVED, APP, &APPROVED_ON);
-    } else if same_exe && approved.is_none() {
-        let _ = util::reg_set_bytes(HKEY_CURRENT_USER, APPROVED, APP, &APPROVED_ON);
     }
 }
 
@@ -127,6 +79,14 @@ fn stop(file: &Path) -> Done {
     Err(wrong(tr("Smooth is still running")))
 }
 
+/// Whether this is the installed copy, and not one that runs from where it was downloaded to.
+pub fn installed() -> bool {
+    exe() == home().join("smooth.exe")
+}
+/// Install from inside the running program. A second process does it, as this one has to leave for the installed copy.
+pub fn begin() -> Done {
+    Command::new(exe()).arg("--install").spawn().map(drop).map_err(wrong)
+}
 /// Copy this program to the user's programs, with a shortcut and an entry in Installed apps.
 pub fn install() -> Done {
     // Shortcuts are written by a COM object.
@@ -156,12 +116,11 @@ pub fn install() -> Done {
     if from != to {
         // From now on Windows starts the installed copy, not the downloaded one.
         if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &run_command(&to))?;
-            if approved_enabled(util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).as_deref()) {
-                let _ = util::reg_set_bytes(HKEY_CURRENT_USER, APPROVED, APP, &APPROVED_ON);
-            }
+            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
         }
-        Command::new(&to).spawn().map_err(wrong)?;
+        let spawn = |flags: u32| Command::new(&to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(flags).spawn();
+        let base = CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0;
+        spawn(base | CREATE_BREAKAWAY_FROM_JOB.0).or_else(|_| spawn(base)).map_err(wrong)?;
     }
     Ok(())
 }
@@ -209,7 +168,7 @@ pub fn uninstall() -> Done {
         // A running program cannot delete itself, so a command does it a moment later:
         // this one file, and its folder if nothing else is in it.
         let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", to.display(), home().display());
-        Command::new("cmd.exe").raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
+        Command::new(util::system("cmd.exe")).raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
     } else {
         let _ = std::fs::remove_file(&to);
         let _ = std::fs::remove_dir(home());
@@ -234,6 +193,12 @@ const FLAG: &str = "--claude-statusline";
 fn claude_settings() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| folder("USERPROFILE", ".claude")).join("settings.json")
 }
+/// Whose limits a status line tells. Who has several accounts gives each a folder of its own; the usual one is where every program is sent.
+fn claude_account() -> String {
+    let usual = util::reg_text(HKEY_CURRENT_USER, "Environment", "CLAUDE_CONFIG_DIR").map_or_else(|| folder("USERPROFILE", ".claude"), PathBuf::from);
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).filter(|d| *d != usual);
+    dir.map_or(String::new(), |d| smooth_core::usage::claude_account(&d.to_string_lossy()))
+}
 /// How the settings of Claude Code were before Smooth first changed them.
 fn before_us(settings: &Path) -> PathBuf {
     settings.with_extension("json.before-smooth")
@@ -249,7 +214,7 @@ fn read_settings() -> Result<serde_json::Map<String, serde_json::Value>, String>
         Ok(t) => match serde_json::from_str(t.trim_start_matches('\u{feff}')) {
             Ok(serde_json::Value::Object(m)) => Ok(m),
             // Better not to touch a file we do not understand.
-            _ => Err(format!("{}: {}", tr("This file cannot be read"), p.display())),
+            _ => Err(pair(tr("This file cannot be read"), p.display())),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(e.to_string()),
@@ -301,7 +266,9 @@ pub fn claude_setup() -> Result<(), String> {
 }
 /// Give the user their own status line back, and forget what Claude Code told.
 pub fn claude_undo() -> Result<(), String> {
-    let _ = std::fs::remove_file(crate::jobs::claude_file());
+    for (_, f) in smooth_core::store::claude_files(&util::data_dir()) {
+        let _ = std::fs::remove_file(f);
+    }
     let mut m = read_settings()?;
     if !line_of(&m).is_some_and(|c| c.contains(FLAG)) {
         return Ok(());
@@ -332,13 +299,14 @@ pub fn claude_line() {
     let mut json = String::new();
     let _ = std::io::stdin().read_to_string(&mut json);
     let plan = smooth_core::usage::claude(&json, util::now());
-    if plan.is_some() {
-        let _ = write_atomic(&crate::jobs::claude_file(), json.as_bytes());
+    let file = crate::jobs::claude_file(&claude_account());
+    if let Some(note) = smooth_core::usage::claude_note(&std::fs::read_to_string(&file).unwrap_or_default(), &json) {
+        let _ = write_atomic(&file, note.as_bytes());
     }
     if let Ok(line) = std::fs::read_to_string(earlier_line()) {
         let bash = (std::env::var_os("MSYSTEM").is_some() || std::env::var_os("SHELL").is_some()).then(git_bash).flatten();
         let args = if bash.is_some() { &["-c"][..] } else { &["-NoProfile", "-Command"][..] };
-        let mut c = Command::new(bash.unwrap_or("powershell.exe".into()));
+        let mut c = Command::new(bash.unwrap_or_else(|| util::system(r"WindowsPowerShell\v1.0\powershell.exe").into()));
         c.args(args).arg(line).stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW.0);
         if let Ok(mut p) = c.spawn() {
             if let Some(mut i) = p.stdin.take() {
@@ -350,19 +318,27 @@ pub fn claude_line() {
     }
     let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
     let ai = smooth_core::config::Config::load(&crate::app::file("config.toml")).ai;
-    let left = if ai.count == smooth_core::config::Count::Left { " left" } else { "" };
+    let what = if ai.count == smooth_core::config::Count::Left { "left" } else { "used" };
     let mut out = v.pointer("/model/display_name").and_then(|m| m.as_str()).unwrap_or("Claude").to_string();
     for w in plan.iter().flat_map(|p| &p.windows) {
-        out += &format!(" · {} {:.0}%{left}", if w.length < 86400 { "5h" } else { "7d" }, ai.shown(w.used / 100.0) * 100.0);
+        out += &format!(" · {} {:.0}% {what}", if w.length < 86400 { "5h" } else { "7d" }, ai.shown(w.used / 100.0) * 100.0);
     }
     println!("{out}");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{approved_enabled, clean_path, copy, run_command, run_target, APPROVED_ON};
+    use super::{copy, starts};
     use std::path::Path;
 
+    #[test]
+    fn notices_that_the_copy_to_start_is_gone() {
+        let here = std::env::current_exe().unwrap().display().to_string();
+        assert!(starts(&format!("\"{here}\"")) && starts(&here) && starts(&format!("\"{here}\" --later")));
+        for gone in [format!("\"{here}.gone.exe\""), String::new(), r#""C:\Nowhere\smooth.exe"#.into()] {
+            assert!(!starts(&gone), "{gone}");
+        }
+    }
     #[test]
     fn knows_which_copy_a_status_line_runs() {
         assert_eq!(copy("C:/Apps/smooth.exe --claude-statusline"), Some(Path::new("C:/Apps/smooth.exe")));
@@ -376,22 +352,5 @@ mod tests {
         ] {
             assert_eq!(copy(own), None, "{own}");
         }
-    }
-
-    #[test]
-    fn parses_formats_and_validates_windows_run_entries() {
-        assert_eq!(clean_path(Path::new(r"\\?\C:\Users\Alice\smooth.exe")), r"C:\Users\Alice\smooth.exe");
-        assert_eq!(run_command(Path::new(r"\\?\C:\My Apps\smooth.exe")), "\"C:\\My Apps\\smooth.exe\" --autostart");
-        assert_eq!(run_target("\"C:\\My Apps\\smooth.exe\" --autostart"), Some(r"C:\My Apps\smooth.exe"));
-        assert_eq!(run_target("\"C:\\Users\\Alice\\Documents\\smooth.exe\""), Some(r"C:\Users\Alice\Documents\smooth.exe"));
-        assert_eq!(run_target(r"C:\Tools\smooth.exe --autostart"), Some(r"C:\Tools\smooth.exe"));
-        assert_eq!(run_target("   "), None);
-        assert_eq!(run_target("\"\""), None);
-
-        assert!(approved_enabled(None));
-        assert!(approved_enabled(Some(&APPROVED_ON)));
-        assert!(approved_enabled(Some(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
-        assert!(!approved_enabled(Some(&[0x03, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])));
-        assert!(!approved_enabled(Some(&[0x01, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])));
     }
 }

@@ -1,13 +1,16 @@
-//! Offline screen capture and text recognition via Windows' built-in `Windows.Media.Ocr`.
+//! Reads the words in a picture or screen capture with what Windows brings along. Nothing leaves the computer.
 use std::collections::HashSet;
-use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+use windows::core::*;
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
-use windows::Storage::Streams::DataWriter;
+use windows::Storage::Streams::{DataWriter, IRandomAccessStream};
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::System::WinRT::{CreateRandomAccessStreamOverStream, RoInitialize, BSOS_DEFAULT, RO_INIT_MULTITHREADED};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
-/// Captured snapshot of the full Windows virtual desktop in top-down BGRA8 format.
+/// Top-down 32-bit BGRA capture of the entire virtual desktop.
 pub struct ScreenShot {
     pub x: i32,
     pub y: i32,
@@ -16,8 +19,8 @@ pub struct ScreenShot {
     pub bgra: Vec<u8>,
 }
 
-/// Captures the entire virtual screen across all connected monitors.
-pub fn capture_virtual_screen() -> Option<ScreenShot> {
+/// Captures the entire virtual desktop (all monitors) into a top-down BGRA8 pixel buffer.
+pub fn capture_screen() -> Option<ScreenShot> {
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -66,7 +69,6 @@ fn downsample_half(bgra: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
 }
 
 /// Runs Windows' built-in OCR on a tightly packed top-down BGRA8 image.
-/// Tries the preferred keyboard/profile language first and falls back across other installed OCR languages.
 pub fn recognize(bgra: &[u8], w: u32, h: u32, preferred_code: Option<&str>) -> Option<String> {
     if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return None;
@@ -139,4 +141,27 @@ pub fn recognize(bgra: &[u8], w: u32, h: u32, preferred_code: Option<&str>) -> O
         }
     }
     smooth_core::ocr::best_result(&candidates)
+}
+
+/// For one of the user's languages, or else for any that is installed. An error if there is none.
+fn engine() -> Result<OcrEngine> {
+    OcrEngine::TryCreateFromUserProfileLanguages().or_else(|e| {
+        let installed = OcrEngine::AvailableRecognizerLanguages()?;
+        installed.into_iter().find_map(|l| OcrEngine::TryCreateFromLanguage(&l).ok()).ok_or(e)
+    })
+}
+/// Is there a language Windows can read?
+pub fn ready() -> bool {
+    engine().is_ok()
+}
+/// A line of text for each line in the picture; none if there are no words in it. Takes a while.
+pub fn read(path: &str) -> Result<Vec<String>> {
+    let bytes = crate::vault::read(path)?;
+    let stream: IRandomAccessStream = unsafe {
+        let s = SHCreateMemStream(Some(&bytes)).ok_or(Error::from(E_OUTOFMEMORY))?;
+        CreateRandomAccessStreamOverStream(&s, BSOS_DEFAULT)?
+    };
+    let picture = BitmapDecoder::CreateAsync(&stream)?.join()?.GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied)?.join()?;
+    let found = engine()?.RecognizeAsync(&picture)?.join()?;
+    Ok(found.Lines()?.into_iter().filter_map(|l| l.Text().ok()).map(|t| t.to_string()).collect())
 }

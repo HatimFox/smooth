@@ -1,13 +1,23 @@
 //! Small helpers shared by the other modules.
-use std::path::PathBuf;
+use smooth_core::color::{rgb, Contrast};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::*;
+use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Time::*;
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -22,6 +32,15 @@ pub fn id(h: HWND) -> isize {
 /// Text of a fixed-size, zero-terminated buffer.
 pub fn text(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
+}
+/// A file that another program keeps. Nobody promises how long it is, and one that is far too long is as good as none.
+pub fn read(path: impl AsRef<Path>) -> Option<String> {
+    read_up_to(path.as_ref(), 8 << 20)
+}
+fn read_up_to(path: &Path, most: u64) -> Option<String> {
+    let mut b = vec![];
+    std::fs::File::open(path).ok()?.take(most + 1).read_to_end(&mut b).ok()?;
+    (b.len() as u64 <= most).then(|| String::from_utf8_lossy(&b).into_owned())
 }
 /// Take over a string allocated by COM.
 pub fn take(p: PWSTR) -> String {
@@ -97,12 +116,55 @@ pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
     out
 }
 pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
-    let b = reg_bytes(root, path, name)?;
-    Some(text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()))
+    Some(utf16(&reg_bytes(root, path, name)?))
 }
+/// Text the way Windows keeps it, up to the first zero.
+pub fn utf16(b: &[u8]) -> String {
+    text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>())
+}
+/// Which Windows this is.
 /// Live host backdrop blur requires Windows 11 (build 22000+).
 pub fn win11() -> bool {
-    reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.parse::<u32>().ok()).is_some_and(|b| b >= 22000)
+    build() >= 22000
+}
+/// Which Windows this is.
+pub fn build() -> u32 {
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.parse().ok()).unwrap_or(0))
+}
+/// Whether glass can show the windows behind it. Windows 10 needs a call without documentation for that, see `see_behind`.
+pub fn live_glass() -> bool {
+    win11() || build() >= 19041 && !BLIND.load(Ordering::Relaxed)
+}
+/// Set when that call has failed.
+static BLIND: AtomicBool = AtomicBool::new(false);
+/// Let a new window of Windows 10 show what is behind it. Has to come before anything is drawn there. Says whether it worked.
+pub fn see_behind(h: isize) -> bool {
+    #[repr(C)]
+    struct Accent {
+        state: i32,
+        flags: u32,
+        colour: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct Attribute {
+        which: u32,
+        data: *mut Accent,
+        size: usize,
+    }
+    type Set = unsafe extern "system" fn(HWND, *mut Attribute) -> BOOL;
+    // WCA_ACCENT_POLICY and ACCENT_ENABLE_HOSTBACKDROP.
+    let mut accent = Accent { state: 5, flags: 0, colour: 0, animation: 0 };
+    let mut what = Attribute { which: 19, data: &mut accent, size: size_of::<Accent>() };
+    let ok = !win11()
+        && live_glass()
+        && unsafe {
+            let set = GetModuleHandleW(w!("user32.dll")).ok().and_then(|m| GetProcAddress(m, s!("SetWindowCompositionAttribute")));
+            set.is_some_and(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Set>(f)(hwnd(h), &mut what).as_bool())
+        };
+    BLIND.store(!ok, Ordering::Relaxed);
+    ok
 }
 pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<()> {
     let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
@@ -138,84 +200,42 @@ pub fn short_path(p: &std::path::Path) -> String {
     }
 }
 
-const NIGHT_LIGHT_KEYS: [&str; 2] = [
-    r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate",
-    r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\Cache\DefaultAccount\$$windows.data.bluelightreduction.bluelightreductionstate\Current",
-];
-
-fn night_light_blob() -> Option<(&'static str, Vec<u8>)> {
-    NIGHT_LIGHT_KEYS.into_iter().find_map(|key| Some((key, reg_bytes(HKEY_CURRENT_USER, key, "Data")?)))
-}
-
-/// Whether Windows Night Light is currently active, or `None` if unavailable.
-pub fn night_light() -> Option<bool> {
-    let (_, data) = night_light_blob()?;
-    smooth_core::night_light::is_enabled(&data)
-}
-
-/// Toggle Windows Night Light via its CloudStore state key; returns the new state when changed.
-pub fn toggle_night_light() -> Option<bool> {
-    let (key, data) = night_light_blob()?;
-    let (next, on) = smooth_core::night_light::toggle(&data)?;
-    reg_set_bytes(HKEY_CURRENT_USER, key, "Data", &next).ok()?;
-    Some(on)
-}
-
-const CDP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CDP";
-
-/// Current Windows Nearby Sharing mode.
-pub fn nearby_sharing() -> smooth_core::controls::NearbySharing {
-    let policy = reg_u32(HKEY_CURRENT_USER, CDP_KEY, "NearShareChannelUserAuthzPolicy").unwrap_or(0);
-    smooth_core::controls::NearbySharing::from_policy(policy)
-}
-
-/// Updates Windows Nearby Sharing mode in the user's CDP registry settings.
-pub fn set_nearby_sharing(mode: smooth_core::controls::NearbySharing) -> Option<smooth_core::controls::NearbySharing> {
-    let policy = mode.policy();
-    reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "NearShareChannelUserAuthzPolicy", policy).ok()?;
-    if mode.active() && reg_u32(HKEY_CURRENT_USER, CDP_KEY, "RomeSdkChannelUserAuthzPolicy") == Some(0) {
-        let _ = reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "RomeSdkChannelUserAuthzPolicy", 1);
-    }
-    if mode.active() || reg_u32(HKEY_CURRENT_USER, CDP_KEY, "CdpSessionUserAuthzPolicy").is_some() {
-        let _ = reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "CdpSessionUserAuthzPolicy", policy);
-    }
-    Some(mode)
-}
-
-/// Current Windows display projection topology (`PC screen only`, `Duplicate`, `Extend`, `Second screen only`).
-pub fn projection() -> Option<smooth_core::controls::Projection> {
-    use windows::Win32::Devices::Display::*;
-    let (mut paths, mut modes) = (0u32, 0u32);
-    unsafe {
-        if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut paths, &mut modes) != ERROR_SUCCESS {
-            return None;
-        }
-        let mut path_buf = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
-        let mut mode_buf = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
-        let mut topology = DISPLAYCONFIG_TOPOLOGY_ID(0);
-        if QueryDisplayConfig(QDC_DATABASE_CURRENT, &mut paths, path_buf.as_mut_ptr(), &mut modes, mode_buf.as_mut_ptr(), Some(&mut topology)) != ERROR_SUCCESS {
-            return None;
-        }
-        smooth_core::controls::Projection::from_topology(topology.0)
-    }
-}
-
-/// Switches the active Windows display projection topology.
-pub fn set_projection(mode: smooth_core::controls::Projection) -> bool {
-    use smooth_core::controls::Projection;
-    use windows::Win32::Devices::Display::*;
-    let flag = match mode {
-        Projection::Internal => SDC_TOPOLOGY_INTERNAL,
-        Projection::Clone => SDC_TOPOLOGY_CLONE,
-        Projection::Extend => SDC_TOPOLOGY_EXTEND,
-        Projection::External => SDC_TOPOLOGY_EXTERNAL,
-    };
-    unsafe { SetDisplayConfig(None, None, SDC_APPLY | flag) == ERROR_SUCCESS.0 as i32 }
-}
-
 /// Whether decimals are written with a comma, as the region settings of Windows have it.
 pub fn decimal_comma() -> bool {
     reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sDecimal").is_some_and(|d| d == ",")
+}
+/// Whether points part the thousands of a number there.
+pub fn thousand_points() -> bool {
+    reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sThousand").is_some_and(|d| d == ".")
+}
+
+/// What the region settings of Windows say about something, with the changes the user made to them.
+fn region(what: u32) -> String {
+    let mut b = [0u16; 80];
+    unsafe { GetLocaleInfoEx(PCWSTR::null(), what, Some(&mut b)) };
+    text(&b)
+}
+/// The first of the ten digits Windows writes the numbers of a language with, if that is the one of the region. Arabic has
+/// others in Egypt than in Morocco.
+pub fn zero_digit(language: &str) -> Option<char> {
+    if region(LOCALE_SISO639LANGNAME) != language {
+        return None;
+    }
+    let plain = region(LOCALE_IDIGITSUBSTITUTION) == "1";
+    region(LOCALE_SNATIVEDIGITS).chars().next().map(|c| if plain { '0' } else { c })
+}
+
+/// The day a week begins with where the user is: 0 = Monday … 6 = Sunday.
+pub fn first_day() -> usize {
+    region(LOCALE_IFIRSTDAYOFWEEK).parse().unwrap_or(0)
+}
+
+/// A date the way Windows writes it on its own taskbar, with the changes the user made to that.
+pub fn short_date(d: smooth_core::date::Date) -> String {
+    let day = SYSTEMTIME { wYear: d.y as u16, wMonth: d.m as u16, wDay: d.d as u16, ..Default::default() };
+    let mut b = [0u16; 128];
+    unsafe { GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, Some(&day), PCWSTR::null(), Some(&mut b), PCWSTR::null()) };
+    text(&b)
 }
 
 /// Choices the user made in Windows that the shell follows.
@@ -232,206 +252,57 @@ pub struct SystemLook {
 }
 /// The language Windows shows itself in, such as `pl-PL`. The region is set on its own there and says nothing about it.
 fn ui_language() -> String {
-    language_name(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
+    language_name(unsafe { GetUserDefaultUILanguage() })
 }
 fn language_name(id: u16) -> String {
     let mut name = [0u16; 85];
-    unsafe { windows::Win32::Globalization::LCIDToLocaleName(id as u32, Some(&mut name), 0) };
+    unsafe { LCIDToLocaleName(id as u32, Some(&mut name), 0) };
     text(&name)
 }
-/// The active keyboard layout of a window.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct InputLang {
-    pub hkl: isize,
-    /// Short uppercase code, such as `EN` or `AR`.
-    pub code: String,
-    /// Localized display name for tooltips and screen readers.
-    pub name: String,
-}
-
-/// Primary language subtag from a Windows locale name such as `en-US` or `ar-MA`, uppercased.
-pub fn short_language_code(locale: &str) -> String {
-    smooth_core::input_lang::short_code(locale)
-}
-
-fn layout_window(h: HWND) -> HWND {
-    unsafe {
-        if h.is_invalid() {
-            return h;
-        }
-        // Store apps host keyboard input in a child CoreWindow on another thread.
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(h, &mut cls);
-        if String::from_utf16_lossy(&cls[..n.max(0) as usize]) == "ApplicationFrameWindow" {
-            if let Ok(c) = FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) {
-                return c;
-            }
-        }
-        let tid = GetWindowThreadProcessId(h, None);
-        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        if tid != 0 && GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndFocus.is_invalid() {
-            return info.hwndFocus;
-        }
-        h
-    }
-}
-
-fn keyboard_layouts() -> Vec<isize> {
-    let mut all = [HKL::default(); 32];
-    let n = unsafe { GetKeyboardLayoutList(Some(&mut all)) };
-    all.iter().take(n.max(0) as usize).map(|k| k.0 as isize).collect()
-}
-
-fn locale_display_name(locale: &str) -> String {
-    if locale.is_empty() {
-        return String::new();
-    }
-    let mut buf = [0u16; 128];
-    let n = unsafe { windows::Win32::Globalization::GetLocaleInfoEx(&HSTRING::from(locale), windows::Win32::Globalization::LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut buf)) };
-    if n > 0 {
-        text(&buf)
-    } else {
-        locale.to_string()
-    }
-}
-
-/// The keyboard layout handle (`HKL`) of `window`, or the calling thread if unknown.
-pub fn input_hkl(window: isize) -> isize {
-    let w = layout_window(hwnd(window));
-    let tid = if w.is_invalid() { 0 } else { unsafe { GetWindowThreadProcessId(w, None) } };
-    let hkl = unsafe { GetKeyboardLayout(tid) }.0 as isize;
-    if hkl != 0 || tid == 0 {
-        hkl
-    } else {
-        unsafe { GetKeyboardLayout(0) }.0 as isize
-    }
-}
-
-/// The active keyboard layout of `window`.
-pub fn input_language(window: isize) -> InputLang {
-    let hkl = input_hkl(window);
-    if hkl == 0 {
-        return InputLang::default();
-    }
-    let locale = language_name(hkl as usize as u16);
-    let code = short_language_code(&locale);
-    let name = locale_display_name(&locale);
-    InputLang { hkl, code, name }
-}
-
-/// All installed keyboard layouts in Windows order.
-pub fn input_languages() -> Vec<InputLang> {
-    keyboard_layouts()
-        .into_iter()
-        .filter(|&hkl| hkl != 0)
-        .map(|hkl| {
-            let locale = language_name(hkl as usize as u16);
-            let code = short_language_code(&locale);
-            let name = locale_display_name(&locale);
-            InputLang { hkl, code, name }
-        })
-        .collect()
-}
-
-/// Whether Windows is configured to keep a separate input language per app window.
-pub fn per_window_input_language() -> bool {
-    let mut per_window = BOOL(0);
-    unsafe { SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, Some(&mut per_window as *mut _ as _), Default::default()) }.is_ok() && per_window.as_bool()
-}
-
-/// Activates `next` for the current Windows session via Text Services Framework (TSF).
-/// Works even when the previous window is Desktop, UWP, or elevated, without stealing focus.
-fn activate_session_profile(next: isize) -> bool {
-    use windows::Win32::UI::TextServices::*;
-    let langid = next as usize as u16;
-    let hkl = HKL(next as _);
-    let flags = TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE;
-    unsafe {
-        let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER) else {
-            return false;
-        };
-        if let Ok(en) = mgr.EnumProfiles(langid) {
-            let mut matched_ime: Option<TF_INPUTPROCESSORPROFILE> = None;
-            let mut buf = [TF_INPUTPROCESSORPROFILE::default(); 1];
-            let mut fetched = 0u32;
-            while en.Next(&mut buf, &mut fetched).is_ok() && fetched == 1 {
-                let p = buf[0];
-                if (p.dwFlags & TF_IPP_FLAG_ENABLED) == 0 {
-                    continue;
-                }
-                if p.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT && p.hkl == hkl {
-                    return mgr.ActivateProfile(p.dwProfileType, p.langid, &p.clsid, &p.guidProfile, p.hkl, flags).is_ok();
-                }
-                if p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR && p.catid == GUID_TFCAT_TIP_KEYBOARD && matched_ime.is_none() {
-                    matched_ime = Some(p);
-                }
-            }
-            if let Some(p) = matched_ime {
-                return mgr.ActivateProfile(p.dwProfileType, p.langid, &p.clsid, &p.guidProfile, p.hkl, flags).is_ok();
-            }
-        }
-        let zero = GUID::zeroed();
-        mgr.ActivateProfile(TF_PROFILETYPE_KEYBOARDLAYOUT, langid, &zero, &zero, hkl, flags).is_ok()
-    }
-}
-
-fn post_input_language(target: isize, also: Option<isize>, session: bool, next: isize) {
-    let post = |h: isize| {
-        if h == 0 {
-            return;
-        }
-        let root = hwnd(h);
-        let focus = layout_window(root);
-        let sent = unsafe { PostMessageW(Some(focus), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(next)) }.is_ok();
-        if !sent && focus != root {
-            let _ = unsafe { PostMessageW(Some(root), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(next)) };
-        }
-    };
-    let switched = session && activate_session_profile(next);
-    if !switched || input_hkl(target) != next {
-        post(target);
-    }
-    if let Some(other) = also.filter(|&o| o != 0 && o != target) {
-        post(other);
-    }
-}
-
-/// Ask `target` (and optionally a second window, such as the previous app or our own open panel)
-/// to switch to a specific keyboard layout `next`. When `session` is true, also updates the active
-/// Windows session profile via TSF. Returns the previous `HKL` if a switch was requested.
-pub fn set_input_language(target: isize, also: Option<isize>, session: bool, next: isize) -> Option<isize> {
-    let current = input_hkl(target);
-    if next == 0 || current == next {
-        return None;
-    }
-    post_input_language(target, also, session, next);
-    Some(current)
-}
-
-/// Ask `target` (and optionally a second window, such as the previous app or our own open panel)
-/// to switch to the next installed keyboard layout. When `session` is true, also updates the
-/// active Windows session profile via TSF. Returns the previous `HKL` when there is another layout.
-pub fn next_input_language(target: isize, also: Option<isize>, session: bool) -> Option<isize> {
-    let all = keyboard_layouts();
-    let current = input_hkl(target);
-    let next = smooth_core::input_lang::next_layout(&all, current)?;
-    post_input_language(target, also, session, next);
-    Some(current)
-}
-
 /// The languages of the keyboards the user can switch between.
 pub fn typed_languages() -> Vec<String> {
-    keyboard_layouts().into_iter().map(|k| language_name(k as usize as u16)).collect()
+    let mut all = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 32];
+    let n = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList(Some(&mut all)) };
+    all.iter().take(n.max(0) as usize).map(|k| language_name(k.0 as usize as u16)).collect()
+}
+const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+/// Whether Windows and the apps are dark, and not only one of them.
+pub fn all_dark() -> bool {
+    ["SystemUsesLightTheme", "AppsUseLightTheme"].iter().all(|v| reg_u32(HKEY_CURRENT_USER, PERSONALIZE, v) == Some(0))
+}
+/// Make Windows and the apps dark or light, and tell them. That waits for each of them, so it needs a thread.
+pub fn set_all_dark(dark: bool) {
+    for v in ["SystemUsesLightTheme", "AppsUseLightTheme"] {
+        let _ = reg_set_u32(HKEY_CURRENT_USER, PERSONALIZE, v, !dark as u32);
+    }
+    unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").as_ptr() as isize), SMTO_ABORTIFHUNG, 1000, None) };
+}
+
+/// The colours of the contrast theme, while one is on.
+pub fn contrast() -> Option<Contrast> {
+    unsafe {
+        let mut h = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, h.cbSize, Some(&mut h as *mut _ as _), Default::default()).ok()?;
+        // Kept as 0x00bbggrr.
+        let c = |i| rgb(GetSysColor(i).swap_bytes() >> 8);
+        h.dwFlags.contains(HCF_HIGHCONTRASTON).then(|| Contrast {
+            window: c(COLOR_WINDOW),
+            text: c(COLOR_WINDOWTEXT),
+            highlight: c(COLOR_HIGHLIGHT),
+            highlight_text: c(COLOR_HIGHLIGHTTEXT),
+            link: c(COLOR_HOTLIGHT),
+        })
+    }
 }
 pub fn system_look() -> SystemLook {
-    const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     unsafe {
         let mut anim = BOOL(1);
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), Default::default());
         let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
         SystemLook {
-            dark: reg_u32(HKEY_CURRENT_USER, P, "SystemUsesLightTheme") != Some(1),
-            transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
+            dark: reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "SystemUsesLightTheme") != Some(1),
+            transparency: reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency") != Some(0),
             animations: anim.as_bool(),
             h24,
             language: smooth_core::i18n::detect(&ui_language()),
@@ -483,23 +354,59 @@ pub fn monitors() -> Vec<Monitor> {
     v.sort_by_key(|m| (!m.primary, m.x, m.y));
     v
 }
+/// What a monitor is called.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorName {
+    /// Names the device and where it is plugged in. Unlike `Monitor::name` it survives a restart.
+    pub path: String,
+    /// The one it gives itself. Empty when it does not, as with many built-in ones.
+    pub label: String,
+}
+/// By `Monitor::name`. Those that Windows says nothing about are missing.
+pub fn monitor_names() -> HashMap<String, MonitorName> {
+    let mut out = HashMap::new();
+    unsafe {
+        let mut paths = vec![];
+        // One may be plugged in between the two calls.
+        for _ in 0..3 {
+            let (mut np, mut nm) = (0, 0);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+                return out;
+            }
+            paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+            let e = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None);
+            paths.truncate(if e.is_ok() { np as usize } else { 0 });
+            if e != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+        for p in &paths {
+            let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            s.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            s.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            (s.header.adapterId, s.header.id) = (p.sourceInfo.adapterId, p.sourceInfo.id);
+            let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            t.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            t.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            (t.header.adapterId, t.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
+            if DisplayConfigGetDeviceInfo(&mut s.header) == 0 && DisplayConfigGetDeviceInfo(&mut t.header) == 0 {
+                let path = text(&t.monitorDevicePath);
+                if !path.is_empty() {
+                    // Of two that show the same picture the first speaks for both.
+                    out.entry(text(&s.viewGdiDeviceName)).or_insert(MonitorName { path, label: text(&t.monitorFriendlyDeviceName).trim().to_owned() });
+                }
+            }
+        }
+    }
+    out
+}
 pub fn cursor() -> (i32, i32) {
     let mut p = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut p);
     }
     (p.x, p.y)
-}
-/// Milliseconds since the last keyboard or mouse input anywhere in Windows.
-pub fn idle_ms() -> u64 {
-    unsafe {
-        let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        if GetLastInputInfo(&mut info).as_bool() {
-            windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime) as u64
-        } else {
-            0
-        }
-    }
 }
 /// Whether a key was pressed since this was last asked, whoever has the keyboard.
 pub fn pressed(k: VIRTUAL_KEY) -> bool {
@@ -516,7 +423,10 @@ pub fn open(target: &str) -> bool {
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
     let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     unsafe {
-        let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
+        // Asked without a window of ours in front, Windows takes it for something in the background, and its question
+        // waits minimized on the taskbar that is out of sight.
+        let owner = admin.then(|| GetForegroundWindow()).filter(|w| crate::wins::pid(*w) == GetCurrentProcessId());
+        let r = ShellExecuteW(owner, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
         r.0 as isize > 32
     }
 }
@@ -524,19 +434,76 @@ pub fn run(target: &str, args: &str, admin: bool) -> bool {
 pub fn edit(path: &str) -> bool {
     unsafe { ShellExecuteW(None, w!("edit"), &HSTRING::from(path), None, None, SW_SHOWNORMAL).0 as isize > 32 }
 }
+/// The full path of a program that comes with Windows. By its name alone Windows would look next to our own file first,
+/// and that may still be in the folder for downloads.
+pub fn system(name: &str) -> String {
+    let mut b = [0u16; 260];
+    unsafe { GetSystemDirectoryW(Some(&mut b)) };
+    format!("{}\\{name}", text(&b))
+}
+/// Explorer is the one that lies elsewhere.
+pub fn explorer() -> String {
+    let mut b = [0u16; 260];
+    unsafe { GetSystemWindowsDirectoryW(Some(&mut b)) };
+    format!("{}\\explorer.exe", text(&b))
+}
+/// What Win+E opens: Explorer, or the folder of the user where another program has put itself in charge of folders.
+pub fn files() -> String {
+    let taken = |class: &str| reg_text(HKEY_CLASSES_ROOT, &format!(r"{class}\shell\open\command"), "").is_some_and(|c| !by_explorer(&c));
+    let home = std::env::var("USERPROFILE").ok().filter(|p| Path::new(p).is_dir());
+    home.filter(|_| taken("Folder") || taken("Directory")).unwrap_or_else(explorer)
+}
+fn by_explorer(command: &str) -> bool {
+    let program = smooth_core::removal::split(command, |p| Path::new(p).is_file()).0.to_lowercase();
+    program.is_empty() || program.rsplit(['\\', '/']).next() == Some("explorer.exe")
+}
 /// Show a file selected in its folder.
 pub fn reveal(path: &str) {
-    run("explorer.exe", &format!("/select,\"{path}\""), false);
+    run(&explorer(), &format!("/select,\"{path}\""), false);
+}
+
+/// Windows asks before it does this, and says so when it did not work. Blocks, as `recycle` does.
+pub fn empty_recycle_bin() {
+    for_dialogs();
+    unsafe {
+        let _ = SHEmptyRecycleBinW(None, None, 0);
+    }
+}
+/// Move files where they can be brought back from. Windows asks whatever it asks in Explorer, above all before they are
+/// gone for good, as on many a stick or network drive. `false` if they are still there.
+pub fn recycle(files: &[String]) -> bool {
+    if files.is_empty() || !files.iter().all(|f| can_go(f)) {
+        return false;
+    }
+    for_dialogs();
+    // An empty one ends the list.
+    let list: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).chain([0]).collect();
+    let flags = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
+    let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(list.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
+}
+/// Not a whole drive, and nothing that would be looked for in the folder we happen to be in.
+fn can_go(file: &str) -> bool {
+    let p = Path::new(file);
+    p.is_absolute() && p.file_name().is_some()
+}
+/// The dialogs of Windows want a thread of the old kind.
+fn for_dialogs() {
+    unsafe {
+        CoUninitialize();
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
 }
 
 /// Bring a window to the front and give it the keyboard.
 pub fn foreground(w: HWND) {
     unsafe {
         // Windows grants the right to do so to whoever sent the last input. While some games run it takes no input from
-        // programs, and during an active OLE drag `SetForegroundWindow` may still be refused; then `SwitchToThisWindow`
-        // brings the target forward.
+        // programs; then only the way Alt+Tab goes is open.
         let nothing = [INPUT { r#type: INPUT_MOUSE, ..Default::default() }];
-        if SendInput(&nothing, size_of::<INPUT>() as i32) != 1 || !SetForegroundWindow(w).as_bool() {
+        if SendInput(&nothing, size_of::<INPUT>() as i32) == 1 {
+            let _ = SetForegroundWindow(w);
+        } else if !SetForegroundWindow(w).as_bool() {
             SwitchToThisWindow(w, true);
         }
     }
@@ -552,6 +519,18 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Ends the thread this runs on, here and now. What it holds stays as it is.
+pub fn end_thread() -> ! {
+    unsafe { ExitThread(0) }
+}
+/// Ends the program, here and now, without the goodbyes of the libraries: after a panic nobody knows what state they are in.
+pub fn end_process(code: u32) -> ! {
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), code);
+    }
+    std::process::abort()
+}
+
 pub fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -561,6 +540,50 @@ pub fn process_path(pid: u32) -> Option<String> {
         r.ok()?;
         Some(String::from_utf16_lossy(&b[..n as usize]))
     }
+}
+/// When a process has begun, if it is still running.
+pub fn started(pid: u32) -> Option<SystemTime> {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut from, mut to, mut kernel, mut user) = Default::default();
+        let r = GetProcessTimes(p, &mut from, &mut to, &mut kernel, &mut user);
+        // Somebody may still hold on to one that has ended.
+        let mut code = 0;
+        let ended = GetExitCodeProcess(p, &mut code).is_err() || code != STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(p);
+        r.ok()?;
+        if ended {
+            return None;
+        }
+        let t = (from.dwHighDateTime as u64) << 32 | from.dwLowDateTime as u64;
+        UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(t.checked_sub(EPOCH as u64 * 10_000_000)? * 100))
+    }
+}
+/// A process, the one that started it, and so on. Ends before Explorer, which starts most programs and
+/// has windows of its own.
+pub fn ancestry(pid: u32) -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut all = std::collections::HashMap::new();
+    unsafe {
+        if let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(s, &mut e).is_ok();
+            while more {
+                if !text(&e.szExeFile).eq_ignore_ascii_case("explorer.exe") {
+                    all.insert(e.th32ProcessID, e.th32ParentProcessID);
+                }
+                more = Process32NextW(s, &mut e).is_ok();
+            }
+            let _ = CloseHandle(s);
+        }
+    }
+    // Numbers are used again, so this could go in circles: each is taken out.
+    let (mut out, mut at) = (vec![], pid);
+    while let Some(parent) = all.remove(&at) {
+        out.push(at);
+        at = parent;
+    }
+    out
 }
 /// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
 pub fn sha256(b: &[u8]) -> String {
@@ -573,155 +596,48 @@ pub fn file_stem(path: &str) -> String {
     std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Seconds since the last key press or mouse move.
-pub fn idle_seconds() -> u32 {
+/// Milliseconds since the last key press or mouse move anywhere in Windows.
+pub fn idle_ms() -> u64 {
     unsafe {
         let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         let _ = GetLastInputInfo(&mut i);
-        windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) / 1000
+        windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) as u64
     }
 }
 
-pub fn user_name() -> String {
-    use windows::Win32::Security::Authentication::Identity::*;
-    unsafe {
-        let (mut b, mut n) = ([0u16; 256], 256u32);
-        if GetUserNameExW(NameDisplay, Some(PWSTR(b.as_mut_ptr())), &mut n) && n > 0 {
-            let s = text(&b);
-            if !s.trim().is_empty() {
-                return s;
-            }
-        }
-    }
-    if let Some(s) = reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI", "LastLoggedOnDisplayName") {
-        let s = s.trim();
-        if !s.is_empty() {
-            return s.to_string();
-        }
-    }
-    std::env::var("USERNAME").unwrap_or_default()
+/// Seconds since the last key press or mouse move.
+pub fn idle_seconds() -> u32 {
+    (idle_ms() / 1000) as u32
 }
 
-fn current_user_sid() -> Option<String> {
-    use windows::Win32::Security::*;
-    unsafe {
-        let mut tok = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
-        let mut needed = 0u32;
-        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut needed);
-        let res = if needed > 0 {
-            let mut buf = vec![0u8; needed as usize];
-            if GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as _), needed, &mut needed).is_ok() {
-                let user = &*(buf.as_ptr() as *const TOKEN_USER);
-                let sid = user.User.Sid;
-                if !sid.is_invalid() {
-                    let auth = &*GetSidIdentifierAuthority(sid);
-                    let id_auth = u64::from_be_bytes([0, 0, auth.Value[0], auth.Value[1], auth.Value[2], auth.Value[3], auth.Value[4], auth.Value[5]]);
-                    let count = *GetSidSubAuthorityCount(sid) as u32;
-                    let mut out = format!("S-1-{id_auth}");
-                    for i in 0..count {
-                        let sub = *GetSidSubAuthority(sid, i);
-                        out.push_str(&format!("-{sub}"));
-                    }
-                    Some(out)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let _ = CloseHandle(tok);
-        res
-    }
+const CDP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CDP";
+
+/// Reads Windows Nearby Sharing mode (`NearShareChannelUserAuthzPolicy`).
+pub fn nearby_sharing() -> smooth_core::controls::NearbySharing {
+    let policy = reg_u32(HKEY_CURRENT_USER, CDP_KEY, "NearShareChannelUserAuthzPolicy").unwrap_or(0);
+    smooth_core::controls::NearbySharing::from_policy(policy)
 }
 
-/// Path to the current Windows / Microsoft account picture, if available.
-pub fn user_picture() -> Option<PathBuf> {
-    if let Some(sid) = current_user_sid() {
-        let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{sid}");
-        for value in ["Image192", "Image208", "Image96", "Image240", "Image64", "Image448", "Image48", "Image1080"] {
-            if let Some(path) = reg_text(HKEY_LOCAL_MACHINE, &key, value) {
-                let p = PathBuf::from(path.trim());
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
+/// Updates Windows Nearby Sharing mode in the user's CDP registry settings.
+pub fn set_nearby_sharing(mode: smooth_core::controls::NearbySharing) -> Option<smooth_core::controls::NearbySharing> {
+    let policy = mode.policy();
+    reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "NearShareChannelUserAuthzPolicy", policy).ok()?;
+    if mode.active() && reg_u32(HKEY_CURRENT_USER, CDP_KEY, "RomeSdkChannelUserAuthzPolicy") == Some(0) {
+        let _ = reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "RomeSdkChannelUserAuthzPolicy", 1);
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let dir = PathBuf::from(appdata).join(r"Microsoft\Windows\AccountPictures");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp")) {
-                    return Some(p);
-                }
-            }
-        }
+    if mode.active() || reg_u32(HKEY_CURRENT_USER, CDP_KEY, "CdpSessionUserAuthzPolicy").is_some() {
+        let _ = reg_set_u32(HKEY_CURRENT_USER, CDP_KEY, "CdpSessionUserAuthzPolicy", policy);
     }
-    None
+    Some(mode)
 }
 
-pub mod session {
-    //! Lock, sleep, sign out, restart, shut down.
-    use windows::core::*;
-    use windows::Win32::Foundation::*;
-    use windows::Win32::Security::*;
-    use windows::Win32::System::Power::*;
-    use windows::Win32::System::Shutdown::*;
-    use windows::Win32::System::Threading::*;
-
-    pub fn lock() {
-        unsafe {
-            let _ = LockWorkStation();
-        }
-    }
-    pub fn sign_out() {
-        unsafe {
-            let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
-        }
-    }
-    fn allow() -> Result<()> {
-        unsafe {
-            let mut t = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t)?;
-            let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
-            LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut p.Privileges[0].Luid)?;
-            p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            let r = AdjustTokenPrivileges(t, false, Some(&p), 0, None, None);
-            let _ = CloseHandle(t);
-            r
-        }
-    }
-    pub fn sleep() {
-        let _ = allow();
-        std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });
-    }
-    pub fn restart() {
-        let _ = allow();
-        unsafe {
-            let _ = ExitWindowsEx(EWX_REBOOT | EWX_RESTARTAPPS, SHTDN_REASON_FLAG_PLANNED);
-        }
-    }
-    pub fn shut_down() {
-        let _ = allow();
-        unsafe {
-            let _ = ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED);
-        }
-    }
-}
-
-#[interface("37c994e7-432b-4834-a2f7-dce1f13b834b")]
+#[windows::core::interface("37c994e7-432b-4834-a2f7-dce1f13b834b")]
 unsafe trait ITipInvocation: IUnknown {
     fn toggle(&self, hwnd: HWND) -> HRESULT;
 }
 
 const UI_HOST_NO_LAUNCH: GUID = GUID::from_u128(0x4ce576fa_83dc_4f88_951c_9d0782b4e376);
 
-/// Checks whether Windows 11's Touch Keyboard is currently visible on screen.
 fn touch_keyboard_visible() -> bool {
     unsafe {
         if let Ok(pane) = CoCreateInstance::<_, IFrameworkInputPane>(&FrameworkInputPane, None, CLSCTX_INPROC_SERVER) {
@@ -744,8 +660,7 @@ fn touch_keyboard_visible() -> bool {
     }
 }
 
-/// Toggles Windows 11's native Touch Keyboard (`ITipInvocation::Toggle`), launching `TabTip.exe`
-/// via `ShellExecuteW` (required for its `uiAccess="true"` manifest) when not yet running.
+/// Toggles Windows 11's native Touch Keyboard (`ITipInvocation::Toggle`), launching `TabTip.exe` when not yet running.
 pub fn toggle_touch_keyboard() {
     let toggle = || -> bool {
         unsafe { CoCreateInstance::<_, ITipInvocation>(&UI_HOST_NO_LAUNCH, None, CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER).and_then(|tip| tip.toggle(GetDesktopWindow()).ok()).is_ok() }
@@ -755,8 +670,6 @@ pub fn toggle_touch_keyboard() {
         let mut done = toggle();
         if !done {
             let tabtip = std::env::var_os("CommonProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Common Files")).join(r"microsoft shared\ink\TabTip.exe");
-            // `TabTip.exe` carries `uiAccess="true"`, so `CreateProcess` fails with ERROR_ELEVATION_REQUIRED;
-            // `ShellExecuteW` (`open`) delegates cleanly to Windows without a UAC prompt.
             if tabtip.is_file() && open(&tabtip.to_string_lossy()) {
                 for _ in 0..6 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -785,6 +698,131 @@ pub fn toggle_touch_keyboard() {
     }
 }
 
+/// Opens Windows 11's Pen menu / Ink Workspace (or Pen settings as fallback).
+pub fn open_pen_menu() {
+    if !open("ms-penworkspace:") {
+        open("ms-settings:pen");
+    }
+}
+
+pub fn user_name() -> String {
+    use windows::Win32::Security::Authentication::Identity::*;
+    unsafe {
+        let (mut b, mut n) = ([0u16; 256], 256u32);
+        if GetUserNameExW(NameDisplay, Some(PWSTR(b.as_mut_ptr())), &mut n) && n > 0 {
+            return text(&b);
+        }
+    }
+    std::env::var("USERNAME").unwrap_or_default()
+}
+
+/// The picture of the account, if one was ever chosen. Windows keeps it as files of several sizes.
+pub fn account_picture() -> Option<String> {
+    let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{}", own_sid()?);
+    ["Image192", "Image208", "Image240", "Image448", "Image96"].into_iter().filter_map(|n| reg_text(HKEY_LOCAL_MACHINE, &key, n)).find(|p| Path::new(p).is_file())
+}
+/// The number of the account, the way the registry writes it.
+fn own_sid() -> Option<String> {
+    use windows::Win32::Security::*;
+    unsafe {
+        let mut t = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
+        // As long as the longest one there can be.
+        let mut b = [0u64; 16];
+        let r = GetTokenInformation(t, TokenUser, Some(b.as_mut_ptr() as _), size_of_val(&b) as u32, &mut 0);
+        let _ = CloseHandle(t);
+        r.ok()?;
+        let sid = (*(b.as_ptr() as *const TOKEN_USER)).User.Sid;
+        let who = (*GetSidIdentifierAuthority(sid)).Value.iter().fold(0, |n, b| n << 8 | *b as u64);
+        let parts = (0..*GetSidSubAuthorityCount(sid) as u32).map(|i| *GetSidSubAuthority(sid, i));
+        Some(parts.fold(format!("S-1-{who}"), |s, p| format!("{s}-{p}")))
+    }
+}
+
+pub mod session {
+    //! Lock, sleep, hibernate, sign out, restart, shut down.
+    use windows::core::*;
+    use windows::Win32::Foundation::*;
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Power::*;
+    use windows::Win32::System::Shutdown::*;
+    use windows::Win32::System::Threading::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    const HIBERFILE_REDUCED: u8 = 1;
+
+    pub fn lock() {
+        unsafe {
+            let _ = LockWorkStation();
+        }
+    }
+    pub fn sign_out() {
+        unsafe {
+            let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
+        }
+    }
+    fn allow() -> Result<()> {
+        unsafe {
+            let mut t = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t)?;
+            let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
+            LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut p.Privileges[0].Luid)?;
+            p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            let r = AdjustTokenPrivileges(t, false, Some(&p), 0, None, None);
+            let _ = CloseHandle(t);
+            r
+        }
+    }
+    /// Whether the computer sleeps in Modern Standby. Such a one refuses to be suspended: it sleeps as soon as its screens
+    /// are off.
+    fn modern_standby() -> bool {
+        let mut can = SYSTEM_POWER_CAPABILITIES::default();
+        unsafe { GetPwrCapabilities(&mut can) && can.AoAc && !can.SystemS3 }
+    }
+    pub fn sleep() {
+        let _ = allow();
+        std::thread::spawn(|| unsafe {
+            if !modern_standby() {
+                SetSuspendState(false, false, false);
+                return;
+            }
+            // The hand is still on the mouse, and moving it would switch the screens on again.
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            // Any window that leaves the answer to Windows will do.
+            if let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) {
+                SendMessageW(h, WM_SYSCOMMAND, Some(WPARAM(SC_MONITORPOWER as usize)), Some(LPARAM(2)));
+                let _ = DestroyWindow(h);
+            }
+        });
+    }
+    pub fn hibernate() {
+        let _ = allow();
+        std::thread::spawn(|| unsafe { SetSuspendState(true, false, false) });
+    }
+    /// Whether Windows can do it, and nobody has taken it out of the power menu of Windows.
+    pub fn can_hibernate() -> bool {
+        const MENU: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FlyoutMenuSettings";
+        let mut c = SYSTEM_POWER_CAPABILITIES::default();
+        // The small file is only good for a fast start.
+        let able = unsafe { GetPwrCapabilities(&mut c) } && c.SystemS4 && c.HiberFilePresent && c.HiberFileType != HIBERFILE_REDUCED;
+        able && super::reg_u32(super::HKEY_LOCAL_MACHINE, MENU, "ShowHibernateOption") != Some(0)
+    }
+    /// With `recovery`, Windows shows its recovery options before it starts again.
+    pub fn restart(recovery: bool) {
+        let _ = allow();
+        let how = EWX_REBOOT | EWX_RESTARTAPPS;
+        unsafe {
+            let _ = ExitWindowsEx(if recovery { how | EWX_BOOTOPTIONS } else { how }, SHTDN_REASON_FLAG_PLANNED);
+        }
+    }
+    pub fn shut_down() {
+        let _ = allow();
+        unsafe {
+            let _ = ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED);
+        }
+    }
+}
+
 /// Hand memory that was freed, but kept at hand by the heaps, back to the system.
 pub fn give_back() {
     use windows::Win32::System::Memory::*;
@@ -798,9 +836,42 @@ pub fn give_back() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn no_whole_drive_goes_to_the_recycle_bin() {
+        assert!([r"C:\a.txt", r"D:\Old things\", r"\\server\share\a.txt"].iter().all(|f| super::can_go(f)));
+        assert!(![r"D:\", "D:", r"\\server\share", r"\\server\share\", "a.txt", r"\a.txt", r"D:\a\..", ""].iter().any(|f| super::can_go(f)));
+    }
+    #[test]
+    fn a_file_that_is_too_long_is_not_read() {
+        let p = std::env::temp_dir().join(format!("smooth-read-{}", std::process::id()));
+        std::fs::write(&p, "12345").unwrap();
+        assert_eq!((super::read_up_to(&p, 5).as_deref(), super::read_up_to(&p, 4)), (Some("12345"), None));
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(super::read(&p), None);
+    }
+    #[test]
+    fn the_number_of_the_account_is_the_one_in_the_registry() {
+        let sid = super::own_sid().unwrap();
+        assert!(!super::reg_keys(super::HKEY_USERS, &sid).is_empty());
+    }
+    #[test]
     fn knows_the_language_of_windows() {
         let name = super::ui_language();
         assert!(name.len() >= 2 && name.is_ascii(), "{name}");
+    }
+    #[test]
+    fn programs_of_windows_are_where_they_should_be() {
+        for f in ["cmd.exe", "taskmgr.exe", "DisplaySwitch.exe", r"WindowsPowerShell\v1.0\powershell.exe"].map(super::system).into_iter().chain([super::explorer()]) {
+            assert!(std::path::Path::new(&f).is_absolute() && std::path::Path::new(&f).is_file(), "{f}");
+        }
+    }
+    #[test]
+    fn folders_may_belong_to_another_program() {
+        for ours in [r"%SystemRoot%\Explorer.exe", r#""C:\Windows\explorer.exe" /root,"%1""#, "explorer.exe", ""] {
+            assert!(super::by_explorer(ours), "{ours}");
+        }
+        for other in [r#""C:\Program Files\Arke\arke.exe" "%1""#, r#"D:\Apps\arke.exe "%1""#] {
+            assert!(!super::by_explorer(other), "{other}");
+        }
     }
     #[test]
     fn sums() {

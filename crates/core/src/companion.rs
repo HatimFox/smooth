@@ -1480,7 +1480,7 @@ mod tests {
 
     #[test]
     fn weather_classifies_every_condition_and_animates_finitely() {
-        let make = |temp, feels, wind, sky, day| Weather { temp, feels, wind, humidity: 55.0, sky, day, hours: vec![], days: vec![] };
+        let make = |temp, feels, wind, sky, day| Weather { temp, feels, wind, humidity: 55.0, sky, day, air: None, hours: vec![], days: vec![], at: (crate::date::Date::new(2026, 1, 1), 0) };
         assert_eq!(classify_weather(&make(18.0, 18.0, 12.0, Sky::Storm, true)), WeatherMood::Storm);
         assert_eq!(classify_weather(&make(-1.0, -4.0, 10.0, Sky::Snow, true)), WeatherMood::Snow);
         assert_eq!(classify_weather(&make(14.0, 13.0, 14.0, Sky::Rain, true)), WeatherMood::Rain);

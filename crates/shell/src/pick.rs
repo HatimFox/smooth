@@ -15,46 +15,31 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Blocks, so call it on its own thread.
-pub fn file() -> Option<String> {
+fn ask(kind: &GUID, name: &str, pattern: PCWSTR, suggest: PCWSTR) -> Option<String> {
     unsafe {
         CoUninitialize();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let name = HSTRING::from(tr("Picture"));
-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp") }]).ok()?;
+        let d: IFileDialog = CoCreateInstance(kind, None, CLSCTX_ALL).ok()?;
+        let name = HSTRING::from(name);
+        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: pattern }]).ok()?;
+        if !suggest.is_null() {
+            d.SetFileName(suggest).ok()?;
+            d.SetDefaultExtension(w!("toml")).ok()?;
+        }
         d.Show(None).ok()?;
         d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(smooth_platform::util::take)
     }
 }
-
-/// Blocks on a native Windows Save dialog for exporting `settings.toml`. Call on a worker thread.
-pub fn save_settings() -> Option<String> {
-    unsafe {
-        CoUninitialize();
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
-        let name = HSTRING::from(tr("Settings file"));
-        let _ = d.SetOptions(FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.toml") }]).ok()?;
-        let _ = d.SetDefaultExtension(w!("toml"));
-        let _ = d.SetFileName(w!("smooth-settings.toml"));
-        d.Show(None).ok()?;
-        d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(smooth_platform::util::take)
-    }
+pub fn picture() -> Option<String> {
+    ask(&FileOpenDialog, tr("Picture"), w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp"), PCWSTR::null())
 }
-
-/// Blocks on a native Windows Open dialog for importing a saved `settings.toml`. Call on a worker thread.
-pub fn open_settings() -> Option<String> {
-    unsafe {
-        CoUninitialize();
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let name = HSTRING::from(tr("Settings file"));
-        let _ = d.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.toml") }]).ok()?;
-        d.Show(None).ok()?;
-        d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(smooth_platform::util::take)
-    }
+pub fn program() -> Option<String> {
+    ask(&FileOpenDialog, tr("Programs"), w!("*.exe"), PCWSTR::null())
+}
+/// A file with settings, to write into or to read from.
+pub fn settings(save: bool) -> Option<String> {
+    let (kind, suggest) = if save { (&FileSaveDialog, w!("Smooth.toml")) } else { (&FileOpenDialog, PCWSTR::null()) };
+    ask(kind, tr("Settings"), w!("*.toml"), suggest)
 }
 
 /// Where the pointer is while a colour is being picked: x above, y below.
@@ -306,7 +291,7 @@ pub fn text_region(link: &Link, preferred_lang: String, accent: Color) {
         // Wait for our own panel to fade away before capturing the screen.
         std::thread::sleep(std::time::Duration::from_millis(240));
         let result = (|| -> Option<String> {
-            let shot = smooth_platform::ocr::capture_virtual_screen()?;
+            let shot = smooth_platform::ocr::capture_screen()?;
             let mut dimmed = shot.bgra.clone();
             for px in dimmed.as_chunks_mut::<4>().0 {
                 px[0] = ((px[0] as u16 * 140) >> 8) as u8;

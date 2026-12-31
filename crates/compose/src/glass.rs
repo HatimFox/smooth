@@ -13,101 +13,8 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
 use windows::Graphics::Effects::IGraphicsEffectSource;
-use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
-
-#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
-struct PathSource(ID2D1PathGeometry);
-
-impl IGeometrySource2D_Impl for PathSource_Impl {}
-impl IGeometrySource2DInterop_Impl for PathSource_Impl {
-    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
-        self.0.cast()
-    }
-    fn TryGetGeometryUsingFactory(&self, _: windows_core::Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
-        self.0.cast()
-    }
-}
-
-/// Geometry of horizontally connected liquid ("gooey") cards in physical pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Gooey {
-    pub count: usize,
-    pub card_w: f32,
-    pub card_h: f32,
-    pub gap: f32,
-    pub radius: f32,
-    pub pinch: f32,
-}
-
-fn build_gooey_path(factory: &ID2D1Factory1, g: Gooey, inset: f32) -> Result<ID2D1PathGeometry> {
-    let n = g.count.max(1);
-    let w = g.card_w;
-    let h = g.card_h;
-    let gap = g.gap;
-    let total_w = n as f32 * w + (n - 1) as f32 * gap;
-    let r = (g.radius.min(w * 0.4).min(h * 0.4) - inset).max(1.0);
-    let k = g.radius.min(w * 0.25);
-    let pinch = g.pinch.min(h * 0.35);
-    let top = inset;
-    let bot = h - inset;
-    let left = inset;
-    let right = total_w - inset;
-    let p_top = pinch + inset;
-    let p_bot = h - pinch - inset;
-    let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
-    let arc = |x: f32, y: f32| D2D1_ARC_SEGMENT {
-        point: pt(x, y),
-        size: D2D_SIZE_F { width: r, height: r },
-        rotationAngle: 0.0,
-        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-        arcSize: D2D1_ARC_SIZE_SMALL,
-    };
-    unsafe {
-        let geo = factory.CreatePathGeometry()?;
-        let sink = geo.Open()?;
-        sink.BeginFigure(pt(left + r, top), D2D1_FIGURE_BEGIN_FILLED);
-        for i in 0..n {
-            let li = i as f32 * (w + gap);
-            let ri = li + w;
-            if i + 1 < n {
-                let m = ri + gap * 0.5;
-                let dx = k + gap * 0.5;
-                sink.AddLine(pt(ri - k, top));
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(ri - k + dx * 0.58, top), point2: pt(m - dx * 0.42, p_top), point3: pt(m, p_top) });
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(m + dx * 0.42, p_top), point2: pt(ri + gap + k - dx * 0.58, top), point3: pt(ri + gap + k, top) });
-            } else {
-                sink.AddLine(pt(right - r, top));
-            }
-        }
-        sink.AddArc(&arc(right, top + r));
-        sink.AddLine(pt(right, bot - r));
-        sink.AddArc(&arc(right - r, bot));
-        for i in (0..n).rev() {
-            let li = i as f32 * (w + gap);
-            if i > 0 {
-                let prev_ri = (i - 1) as f32 * (w + gap) + w;
-                let m = prev_ri + gap * 0.5;
-                let dx = k + gap * 0.5;
-                sink.AddLine(pt(li + k, bot));
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(li + k - dx * 0.58, bot), point2: pt(m + dx * 0.42, p_bot), point3: pt(m, p_bot) });
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(m - dx * 0.42, p_bot), point2: pt(prev_ri - k + dx * 0.58, bot), point3: pt(prev_ri - k, bot) });
-            } else {
-                sink.AddLine(pt(left + r, bot));
-            }
-        }
-        sink.AddArc(&arc(left, bot - r));
-        sink.AddLine(pt(left, top + r));
-        sink.AddArc(&arc(left + r, top));
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
-        Ok(geo.into())
-    }
-}
 
 pub fn ui_color(c: Color) -> windows::UI::Color {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -132,23 +39,32 @@ pub enum Backdrop {
 
 pub struct GlassStyle {
     pub backdrop: Backdrop,
-    pub shadow: CompositionNineGridBrush,
-    pub shadow_reach: f32,
+    /// None at all, if nobody wants one.
+    shadow: Option<CompositionNineGridBrush>,
+    shadow_reach: f32,
+    /// How far it falls, and which way.
+    shadow_drop: (f32, f32),
 }
 
 impl GlassStyle {
-    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
-        let inset = reach + corner;
-        let n = (inset * 2.0) as u32 + 2;
-        let px = shadow_pixels(n, reach, corner, strength);
-        let layer = gfx.layer()?;
-        layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
-        layer.stretch()?;
-        let nine = gfx.compositor.CreateNineGridBrush()?;
-        nine.SetInsets(inset)?;
-        nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+    /// `round`: 1 for a shadow of round corners, 0 for one of square ones. `way`: where it falls, `(0, 1)` is down.
+    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, (strength, round): (f32, f32), way: (f32, f32)) -> Result<GlassStyle> {
+        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale * round).round());
+        let make = || -> Result<CompositionNineGridBrush> {
+            let inset = reach + corner;
+            let n = (inset * 2.0) as u32 + 2;
+            let px = shadow_pixels(n, reach, corner, strength);
+            let layer = gfx.layer()?;
+            layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
+            layer.stretch()?;
+            let nine = gfx.compositor.CreateNineGridBrush()?;
+            nine.SetInsets(inset)?;
+            nine.SetSource(layer.brush())?;
+            Ok(nine)
+        };
+        let shadow = if strength > 0.0 { Some(make()?) } else { None };
+        let drop = (reach * 0.18).round();
+        Ok(GlassStyle { backdrop, shadow, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
     }
 }
 
@@ -183,11 +99,10 @@ pub struct Glass {
     gfx: Rc<Gfx>,
     pub root: ContainerVisual,
     props: CompositionPropertySet,
-    body: ContainerVisual,
-    rect_geo: CompositionRoundedRectangleGeometry,
-    rim_geo: CompositionRoundedRectangleGeometry,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    /// Hardly a trace of white, and only while the glass is drawn anew.
+    veil: SpriteVisual,
     shadow: SpriteVisual,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
@@ -198,15 +113,11 @@ pub struct Glass {
     values: RefCell<[Animated; 5]>,
     visible: Cell<bool>,
     pressed: Cell<bool>,
-    lifted: Cell<f32>,
+    bare: Cell<bool>,
+    lifted: Cell<(f32, f32)>,
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
-    gooey: Cell<Option<Gooey>>,
-    /// Whether this glass draws its own backdrop/tint/rim/shadow (false for islands inside a unified dock/full bar).
-    shell: Cell<bool>,
-    /// Whether the drop shadow is suppressed (e.g. edge-to-edge full-width taskbar).
-    no_shadow: Cell<bool>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -227,7 +138,7 @@ impl Glass {
         let pos2 = expr(&HSTRING::from(POS))?;
         let pos3 = expr(&HSTRING::from("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?;
         let size = expr(h!("Vector2(g.w, g.h)"))?;
-        let radius = expr(h!("Vector2(Min(g.r, g.h / 2), Min(g.r, g.h / 2))"))?;
+        let radius = expr(h!("Vector2(Min(g.r, Min(g.w, g.h) / 2), Min(g.r, Min(g.w, g.h) / 2))"))?;
 
         let geo = c.CreateRoundedRectangleGeometry()?;
         geo.StartAnimation(h!("Offset"), &pos2)?;
@@ -239,8 +150,10 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
-        let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        for v in [&backdrop, &tint] {
+        let (backdrop, tint, veil) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        veil.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 1, R: 255, G: 255, B: 255 })?)?;
+        veil.SetOpacity(0.0)?;
+        for v in [&backdrop, &tint, &veil] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -254,7 +167,7 @@ impl Glass {
         let line = c.CreateRoundedRectangleGeometry()?;
         line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
         line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0), Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0))"))?)?;
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
@@ -269,11 +182,9 @@ impl Glass {
             gfx: gfx.clone(),
             root,
             props,
-            body,
-            rect_geo: geo,
-            rim_geo: line,
             backdrop,
             tint,
+            veil,
             shadow,
             rim,
             content,
@@ -282,71 +193,11 @@ impl Glass {
             values: RefCell::new([Animated::new(0.0); 5]),
             visible: Cell::new(false),
             pressed: Cell::new(false),
-            lifted: Cell::new(0.0),
+            bare: Cell::new(false),
+            lifted: Cell::new((0.0, 0.0)),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
-            gooey: Cell::new(None),
-            shell: Cell::new(true),
-            no_shadow: Cell::new(false),
         })
-    }
-
-    /// Shows or hides this glass's own backdrop, tint, rim and shadow while keeping its content visible.
-    /// Used so resting islands sit cleanly inside one unified Dock or Full-width glass bar.
-    pub fn set_shell(&self, on: bool) -> Result<()> {
-        if self.shell.replace(on) == on {
-            return Ok(());
-        }
-        self.backdrop.SetIsVisible(on)?;
-        self.tint.SetIsVisible(on)?;
-        self.rim.SetIsVisible(on)?;
-        self.shadow.SetIsVisible(on && !self.no_shadow.get() && self.gooey.get().is_none())?;
-        if let Some(f) = &*self.frost.borrow() {
-            f.SetIsVisible(on)?;
-        }
-        Ok(())
-    }
-
-    /// Enables or suppresses the outer drop shadow (suppressed for edge-to-edge full-width bars).
-    pub fn set_shadow(&self, on: bool) -> Result<()> {
-        if self.no_shadow.replace(!on) == !on {
-            return Ok(());
-        }
-        self.shadow.SetIsVisible(on && self.shell.get() && self.gooey.get().is_none())
-    }
-
-    /// Clip the glass backdrop, tint, content and rim to a liquid-connected multi-card silhouette
-    /// (or restore the standard rounded rectangle when `None`).
-    pub fn set_gooey(&self, spec: Option<Gooey>) -> Result<()> {
-        if self.gooey.get() == spec {
-            return Ok(());
-        }
-        let c = &self.gfx.compositor;
-        let shape = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
-        match spec {
-            Some(g) if g.count >= 2 => {
-                let clip_src: IGeometrySource2D = PathSource(build_gooey_path(&self.gfx.factory, g, 0.0)?).into();
-                let clip_geo = c.CreatePathGeometryWithPath(&CompositionPath::Create(&clip_src)?)?;
-                let clip = c.CreateGeometricClipWithGeometry(&clip_geo)?;
-                clip.StartAnimation(h!("Offset"), &self.expr(h!("Vector2(g.px - g.w * g.ax, g.py - g.h * g.ay)"))?)?;
-                self.body.SetClip(&clip)?;
-
-                let rim_src: IGeometrySource2D = PathSource(build_gooey_path(&self.gfx.factory, g, 0.5)?).into();
-                let rim_geo = c.CreatePathGeometryWithPath(&CompositionPath::Create(&rim_src)?)?;
-                shape.SetGeometry(&rim_geo)?;
-                shape.StartAnimation(h!("Offset"), &self.expr(h!("Vector2(g.px - g.w * g.ax, g.py - g.h * g.ay)"))?)?;
-                self.shadow.SetIsVisible(false)?;
-            }
-            _ => {
-                self.body.SetClip(&c.CreateGeometricClipWithGeometry(&self.rect_geo)?)?;
-                shape.StopAnimation(h!("Offset"))?;
-                shape.SetOffset(Vector2::default())?;
-                shape.SetGeometry(&self.rim_geo)?;
-                self.shadow.SetIsVisible(self.shell.get() && !self.no_shadow.get())?;
-            }
-        }
-        self.gooey.set(spec);
-        Ok(())
     }
 
     /// For glass that lies on other glass. The live backdrop only knows what is behind the window, so
@@ -392,7 +243,7 @@ impl Glass {
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
-            f.SetIsVisible(live && self.shell.get())?;
+            f.SetIsVisible(live)?;
         }
         // The wallpaper is drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);
@@ -415,13 +266,16 @@ impl Glass {
         let rim = c.CreateLinearGradientBrush()?;
         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.0))?)?;
+        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.1))?)?;
+        let line = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+        line.SetStrokeBrush(&rim)?;
+        line.SetStrokeThickness(if p.edge.is_some() { 2.0 } else { 1.0 })?;
 
-        self.shadow.SetBrush(&s.shadow)?;
-        let r = s.shadow_reach;
-        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
+        let Some(shadow) = &s.shadow else { return self.shadow.SetBrush(None::<&CompositionBrush>) };
+        self.shadow.SetBrush(shadow)?;
+        let (r, (dx, dy)) = (s.shadow_reach, s.shadow_drop);
+        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {}, g.py - g.h * g.ay - {}, 0)", r - dx, r - dy)))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
     }
 
@@ -471,6 +325,18 @@ impl Glass {
         }
         Ok(())
     }
+    /// Put what has arrived where it belongs once more. A spring that runs while the screen is off can get
+    /// stuck on its way, and nothing tells.
+    pub fn settle(&self) -> Result<()> {
+        let now = Instant::now();
+        for (a, name) in self.values.borrow_mut().iter_mut().zip(NAMES) {
+            if a.settled(now) {
+                let to = a.target();
+                drive(&self.gfx.compositor, &self.props, name, a, to, None, now)?;
+            }
+        }
+        Ok(())
+    }
     /// Where it is on screen right now.
     pub fn shape(&self, now: Instant) -> Shape {
         let v = self.values.borrow();
@@ -506,6 +372,23 @@ impl Glass {
         self.fade_until.set(None);
         self.root.SetIsVisible(false)
     }
+    /// Have all of it drawn again for a moment. Windows keeps the blur it has until something in front of
+    /// it changes, even one that was made while other glass was open.
+    pub fn freshen(&self) -> Result<()> {
+        fade(&self.veil, Some(1.0), 0.0, Duration::from_millis(1500), Duration::ZERO)
+    }
+    /// Only what is in it can be seen, because it lies on glass that is there for several.
+    pub fn bare(&self, on: bool, time: Duration) -> Result<()> {
+        if self.bare.replace(on) == on {
+            return Ok(());
+        }
+        let parts: [Visual; 4] = [self.shadow.cast()?, self.backdrop.cast()?, self.tint.cast()?, self.rim.cast()?];
+        parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))
+    }
+    /// It ends where windows begin, so it throws no shadow on them.
+    pub fn flat(&self) -> Result<()> {
+        self.shadow.SetIsVisible(false)
+    }
     /// Give way a little under the finger.
     pub fn press(&self, down: bool, on: Option<Spring>) -> Result<()> {
         if self.pressed.replace(down) == down {
@@ -515,12 +398,16 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
         scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
     }
-    /// Rise towards the pointer by `dy` pixels; 0 to lie down again.
-    pub fn lift(&self, dy: f32, on: Option<Spring>) -> Result<()> {
-        if self.lifted.replace(dy) == dy {
-            return Ok(());
+    /// Rise towards the pointer by so many pixels; none to lie down again.
+    pub fn lift(&self, by: (f32, f32), on: Option<Spring>) -> Result<()> {
+        let was = self.lifted.replace(by);
+        if was.0 != by.0 {
+            go(&self.root, h!("Offset.X"), None, by.0, on, Duration::ZERO)?;
         }
-        go(&self.root, h!("Offset.Y"), None, dy, on, Duration::ZERO)
+        if was.1 != by.1 {
+            go(&self.root, h!("Offset.Y"), None, by.1, on, Duration::ZERO)?;
+        }
+        Ok(())
     }
     /// The point that stays while the glass grows, for expressions about it.
     pub(crate) fn rest(&self, v: &Visual) -> Result<()> {
@@ -545,10 +432,21 @@ impl Glass {
         if time.is_zero() || !self.visible() {
             return self.hide();
         }
+        self.fade_out(time)?;
+        zoom(&self.root, None, 0.96, time)
+    }
+    /// Appear in place. On its way out it turns around where it is.
+    pub fn fade_in(&self, time: Duration) -> Result<()> {
+        let from = (!self.leaving()).then_some(0.0);
+        self.visible.set(true);
+        self.fade_until.set(None);
+        self.root.SetIsVisible(true)?;
+        fade(&self.root, from, 1.0, time, Duration::ZERO)
+    }
+    pub fn fade_out(&self, time: Duration) -> Result<()> {
         self.visible.set(false);
         self.fade_until.set(Some(Instant::now() + time));
-        fade(&self.root, None, 0.0, time, Duration::ZERO)?;
-        zoom(&self.root, None, 0.96, time)
+        fade(&self.root, None, 0.0, time, Duration::ZERO)
     }
     /// On its way out, but still to be seen.
     pub fn leaving(&self) -> bool {
@@ -585,6 +483,13 @@ pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: 
 }
 
 pub fn fade(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> Result<()> {
+    fade_by(ease, v, from, to, time, delay)
+}
+/// Stays in sight for most of the time, for what should be seen leaving.
+pub fn fade_late(v: &impl Interface, to: f32, time: Duration, delay: Duration) -> Result<()> {
+    fade_by(|c| c.CreateCubicBezierEasingFunction(Vector2 { X: 0.4, Y: 0.0 }, Vector2 { X: 0.85, Y: 1.0 }), v, None, to, time, delay)
+}
+fn fade_by(ease: impl Fn(&Compositor) -> Result<CubicBezierEasingFunction>, v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> Result<()> {
     let v: Visual = v.cast()?;
     if time.is_zero() {
         v.SetOpacity(to)?;
@@ -634,6 +539,10 @@ pub fn put(o: &impl Interface, name: &HSTRING, v: f32) -> Result<()> {
 /// Send one number of something to a value: on a spring that starts from where it is, as fast as it
 /// moves, or from `from`; without a spring at once. It sets out `after` a while.
 pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration) -> Result<()> {
+    go_at(o, name, from, to, on, after, None)
+}
+/// The same with a speed of its own to set out with.
+pub fn go_at(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration, speed: Option<f32>) -> Result<()> {
     let o: CompositionObject = o.cast()?;
     let c = o.Compositor()?;
     // A spring without a way to go would not even start, and leave everything as it is.
@@ -646,6 +555,9 @@ pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Op
     a.SetFinalValue(&single(to)?)?;
     if let Some(f) = from {
         a.SetInitialValue(&single(f)?)?;
+    }
+    if let Some(v) = speed {
+        a.SetInitialVelocity(v)?;
     }
     if !after.is_zero() {
         a.SetDelayTime(span(after))?;

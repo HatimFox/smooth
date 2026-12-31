@@ -7,7 +7,7 @@
 //! 2. A **TF-IDF + cosine similarity** retrieval engine over a built-in bilingual Smooth
 //!    Knowledge Base, plus instant math evaluation (`crate::calc`) and personalized greetings.
 use crate::ai_chat::is_mostly_arabic;
-use crate::config::{BarStyle, CompanionStyle, Config, Edge, Hide, Island, Theme};
+use crate::config::{Backing, CompanionStyle, Config, Edge, Hide, Island, Theme};
 use crate::knowledge::KB;
 use std::collections::HashMap;
 
@@ -40,7 +40,7 @@ pub enum AgentPage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentAction {
     BarEdge(Edge),
-    BarStyle(BarStyle),
+    BarBacking(Backing),
     BarHide(Hide),
     BarIconSize(f32),
     BarFloatingPanels(bool),
@@ -85,7 +85,7 @@ impl AgentAction {
         matches!(
             self,
             AgentAction::BarEdge(_)
-                | AgentAction::BarStyle(_)
+                | AgentAction::BarBacking(_)
                 | AgentAction::BarHide(_)
                 | AgentAction::BarIconSize(_)
                 | AgentAction::BarFloatingPanels(_)
@@ -495,15 +495,15 @@ fn parse_single_clause(raw: &str, cfg: &Config, ar: bool) -> Option<(AgentAction
     let bar_word = has_any(&n, &["bar", "taskbar", "الشريط", "شريط", "المهام", "شكل", "نمط", "وضع", "style", "mode"]);
     if bar_word && has_any(&n, &["dock", "macos", "دوك", "قطعه واحده", "موحد"]) {
         let msg = if ar { "تم تحويل شريط المهام إلى وضع Dock." } else { "Switched the taskbar to Dock style." };
-        return Some((AgentAction::BarStyle(BarStyle::Dock), msg.into()));
+        return Some((AgentAction::BarBacking(Backing::Dock), msg.into()));
     }
     if bar_word && has_any(&n, &["full", "windows 11", "كامل", "عرض كامل", "ممتد"]) && !has_any(&n, &["fullscreen", "full screen", "ملء الشاشه", "لعبه", "game"]) {
         let msg = if ar { "تم تحويل شريط المهام إلى الوضع الكامل (Full)." } else { "Switched the taskbar to Full bar style." };
-        return Some((AgentAction::BarStyle(BarStyle::Full), msg.into()));
+        return Some((AgentAction::BarBacking(Backing::Always), msg.into()));
     }
     if bar_word && has_any(&n, &["islands", "island style", "جزر", "الجزر"]) && !has_any(&n, &["hide", "remove", "add", "show", "اخف", "ازل", "اضف", "اظهر"]) {
         let msg = if ar { "تم تحويل شريط المهام إلى وضع الجزر (Islands)." } else { "Switched the taskbar to Islands style." };
-        return Some((AgentAction::BarStyle(BarStyle::Islands), msg.into()));
+        return Some((AgentAction::BarBacking(Backing::Off), msg.into()));
     }
 
     if has_any(&n, &["bar", "taskbar", "الشريط", "شريط"]) {
@@ -3327,7 +3327,7 @@ pub fn answer_offline(input: &str, cfg: &Config, ctx: &AgentContext) -> AgentRep
     }
 
     // 2. Instant built-in calculator (reuses Smooth's own pure-Rust expression evaluator).
-    if let Some(val) = crate::calc::eval(trimmed, false) {
+    if let Some(val) = crate::calc::eval(trimmed, false, false) {
         let formatted = if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 { format!("{:.0}", val) } else { format!("{:.4}", val).trim_end_matches('0').trim_end_matches('.').to_string() };
         return finalize_memory(AgentReply::plain(format!("= {formatted}")), &norm, ar);
     }
@@ -3773,15 +3773,15 @@ mod tests {
 
         // Bar style commands (English & Arabic, undoable).
         let dock = try_execute_command("switch taskbar to dock", &cfg).unwrap();
-        assert_eq!(dock.actions, vec![AgentAction::BarStyle(BarStyle::Dock)]);
+        assert_eq!(dock.actions, vec![AgentAction::BarBacking(Backing::Dock)]);
         assert!(dock.undoable);
 
         let full = try_execute_command("حول الشريط إلى الوضع الكامل", &cfg).unwrap();
-        assert_eq!(full.actions, vec![AgentAction::BarStyle(BarStyle::Full)]);
+        assert_eq!(full.actions, vec![AgentAction::BarBacking(Backing::Always)]);
         assert!(full.undoable);
 
         let islands = try_execute_command("bar style islands", &cfg).unwrap();
-        assert_eq!(islands.actions, vec![AgentAction::BarStyle(BarStyle::Islands)]);
+        assert_eq!(islands.actions, vec![AgentAction::BarBacking(Backing::Off)]);
 
         // Timed reminders start CountdownTimer and optionally add a Home to-do.
         let rem_ar = try_execute_command("ذكرني بعد 15 دقيقة بشرب الماء", &cfg).unwrap();

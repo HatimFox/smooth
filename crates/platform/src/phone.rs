@@ -23,7 +23,7 @@ fn read() -> Option<Card> {
 }
 
 fn paired() -> Vec<Paired> {
-    crate::net::paired().into_iter().filter(|d| d.phone).map(|d| Paired { name: d.name, connected: d.connected, battery: d.battery }).collect()
+    crate::net::paired().into_iter().filter(|d| d.kind == smooth_core::bluetooth::DeviceKind::Phone).map(|d| Paired { name: d.name, connected: d.connected, battery: d.battery }).collect()
 }
 
 /// Slow; for a worker thread.

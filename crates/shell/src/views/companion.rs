@@ -831,7 +831,7 @@ fn message_height(ui: &Ui, m: &ChatMessage, area_w: f32) -> f32 {
     let bw = bubble_width(area_w, m.role == ChatRole::User);
     let pad_r = if m.role == ChatRole::Assistant && !m.error { 32.0 } else { 12.0 };
     let text_w = (bw - 12.0 - pad_r).max(80.0);
-    let th = ui.p.height(&m.text, 13.0, 400, text_w).ceil();
+    let th = ui.p.shared().measure(&m.text, 13.0, 400, Some(text_w)).1.ceil();
     let choices_h = if m.choices.is_empty() { 0.0 } else { choice_rows(ui, &m.choices, (bw - 24.0).max(80.0)).len() as f32 * 32.0 + 4.0 };
     let footer_h = if has_footer_action(ui.st, m) { 34.0 } else { 0.0 };
     (th + 18.0 + choices_h + footer_h).max(36.0)
