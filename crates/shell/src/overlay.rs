@@ -117,6 +117,12 @@ fn place_of_with(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect
             smooth_core::companion::floating_panel_rect(ctx.w, ctx.h, s.0, s.1, anchor, saved, layout::MARGIN)
         }
         What::Sticker(_) => smooth_core::companion::sticker_rect(ctx.w, ctx.h, p.from, s.0, s.1, 8.0, layout::MARGIN),
+        What::Menu(Menu::Keyboard) => {
+            let x = (p.from.x - s.0).clamp(12.0, (ctx.w - s.0 - 12.0).max(12.0));
+            let up = p.from.y - s.1;
+            let y = if up >= 12.0 { up } else { (p.from.y + 36.0).min((ctx.h - s.1 - 12.0).max(12.0)) };
+            rect(x, y, s.0, s.1)
+        }
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
         // Magnified apps reach above the bar.
         What::Tip(_) => layout::above(st, ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),

@@ -246,7 +246,14 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
             PAD * 2.0 + tiles_height(tiles(st, true).len(), WIDE) + sliders * 48.0 + small_height(st) + drives_height(st) + foot_height(st)
         }
-        Quick::Wifi | Quick::Bluetooth => 440.0,
+        Quick::Wifi => {
+            if st.net.adapters.len() > 1 {
+                476.0
+            } else {
+                440.0
+            }
+        }
+        Quick::Bluetooth => 440.0,
         Quick::Vpn => (PAD * 2.0 + 48.0 + (st.net.vpns.len() as f32 * 48.0).max(150.0) + 46.0).min(440.0),
         Quick::Tray => (PAD * 2.0 + 48.0 + every_tray(st).len().max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
@@ -629,9 +636,25 @@ pub fn battery(b: &smooth_platform::power::Battery) -> String {
 }
 
 fn wifi(ui: &mut Ui, mut a: Rect) {
-    let st = ui.st;
+    let (st, c) = (ui.st, ui.c);
     let on = st.net.wifi.unwrap_or(false);
     head(ui, &mut a, "Wi-Fi", st.net.wifi.map(|on| (on, Act::Wifi(!on))));
+    if st.net.adapters.len() > 1 {
+        let cur = st.net.adapter.and_then(|id| st.net.adapters.iter().find(|x| x.id == id)).or_else(|| st.net.adapters.first());
+        if let Some(cur) = cur {
+            let row = a.cut_top(36.0);
+            a.cut_top(8.0);
+            ui.plate(row, 12.0, c.card);
+            let mut inner = row.inset(12.0, 0.0);
+            ui.p.icon(if cur.radio_on { g::WIFI[4] } else { g::WIFI[0] }, inner.cut_left(18.0), 14.0, if cur.radio_on { c.accent } else { c.dim });
+            inner.cut_left(8.0);
+            ui.p.icon(g::DOWN, inner.cut_right(16.0), 10.0, c.dim);
+            inner.cut_right(6.0);
+            ui.text(&cur.name, inner, 12.5, 500, c.text);
+            let s = ui.spot(row, &cur.name, 12.0, Act::Open(What::Menu(Menu::WifiAdapter)));
+            s.tip = Some(cur.name.clone());
+        }
+    }
     let mut foot = a.cut_bottom(36.0);
     if on {
         let refresh = foot.cut_left(132.0);
@@ -675,13 +698,32 @@ fn opened(st: &State, w: &Wifi) -> bool {
 }
 
 /// What a click on a network does. The one in use is not given up before somebody has seen what the button says,
-/// and one that is being joined is left alone.
+/// and one that is being joined is left alone. Unprofiled enterprise networks open Windows settings.
 fn click(st: &State, w: &Wifi) -> Option<Act> {
     match () {
         _ if st.net.joining.as_deref() == Some(&w.ssid) => None,
         _ if w.connected => Some(Act::Network(w.ssid.clone())),
-        _ => Some(Act::Connect(w.ssid.clone(), w.secure && !w.known)),
+        _ if !w.known && w.security.is_enterprise() => Some(Act::Url("ms-settings:network-wifi".into())),
+        _ => Some(Act::Connect(w.ssid.clone(), !w.known && (w.security.needs_password() || (w.secure && w.security == smooth_core::net::Security::Open)))),
     }
+}
+
+fn connected_wifi_subtitle(st: &State, w: &Wifi) -> String {
+    let mut parts: Vec<String> = vec![tr("Connected").to_string()];
+    let sec = w.security.label();
+    if !sec.is_empty() {
+        parts.push(sec.to_string());
+    }
+    if let Some(band) = st.net.band {
+        parts.push(band.to_string());
+    }
+    if let Some(ch) = st.net.channel {
+        parts.push(format!("Ch {ch}"));
+    }
+    if let Some(speed) = st.net.link_kbps.and_then(smooth_core::net::format_link_speed) {
+        parts.push(speed);
+    }
+    parts.join(" · ")
 }
 
 /// What a click on the tile does: with a single VPN there is nothing to choose.
@@ -796,13 +838,18 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 r.cut_left(12.0);
                 if w.secure {
                     ui.p.icon(g::LOCK, r.cut_right(18.0), 11.0, c.faint);
+                    let sec = w.security.label();
+                    if !w.connected && !sec.is_empty() {
+                        let sw = ui.p.measure(sec, 10.5, 400).ceil() + 6.0;
+                        ui.right(sec, r.cut_right(sw), 10.5, 400, c.faint);
+                    }
                 }
                 if joining {
                     ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
                     ui.text(tr("Connecting…"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
                 } else if w.connected {
                     ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                    ui.text(tr("Connected"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                    ui.text(&connected_wifi_subtitle(st, w), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
                 } else if st.net.failed.as_deref() == Some(&w.ssid) {
                     ui.text(&w.ssid, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 400, c.text);
                     ui.text(tr("Could not connect"), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.warn);

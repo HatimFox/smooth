@@ -34,6 +34,7 @@ pub mod knowledge;
 pub mod layout;
 pub mod looks;
 pub mod lyrics;
+pub mod net;
 pub mod night;
 pub mod ocr;
 pub mod phone;

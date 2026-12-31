@@ -115,6 +115,8 @@ pub enum Menu {
     Drive,
     /// The network adapters to measure.
     Adapter,
+    /// Wi-Fi cards available on this computer, to switch which one scans and connects.
+    WifiAdapter,
     /// The graphics cards.
     Card,
     RecycleBin,
@@ -380,6 +382,8 @@ pub enum Act {
     Session(Session),
     Wifi(bool),
     RefreshWifi,
+    /// Switch the active Wi-Fi adapter by interface GUID.
+    WifiAdapter(u128),
     Bluetooth(bool),
     Airplane(bool),
     Hotspot(bool),

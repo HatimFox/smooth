@@ -84,6 +84,7 @@ fn companion_action_kind(a: &Act) -> Option<smooth_core::companion::ActionKind> 
         | Act::AllDark(_)
         | Act::Wallpaper(_)
         | Act::Wifi(_)
+        | Act::WifiAdapter(_)
         | Act::Airplane(_)
         | Act::Bluetooth(_)
         | Act::Hotspot(_)
@@ -200,7 +201,22 @@ impl App {
                         }
                     }
                 }
-                self.open_menu(What::Menu(m), at.monitor, point.0, point.1)
+                let (dx, dy) = (point.0 - at.x, point.1 - at.y);
+                if m == Menu::Keyboard {
+                    if self.shown.menu.as_ref().is_some_and(|p| p.what == What::Menu(Menu::Keyboard)) {
+                        self.close_menu();
+                        return;
+                    }
+                    self.open_menu(What::Menu(m), at.monitor, at.from.right() + dx, at.from.y + dy - 6.0);
+                } else if m == Menu::WifiAdapter {
+                    if self.shown.menu.as_ref().is_some_and(|p| p.what == What::Menu(Menu::WifiAdapter)) {
+                        self.close_menu();
+                        return;
+                    }
+                    self.open_menu(What::Menu(m), at.monitor, at.from.x, at.from.bottom() + 4.0);
+                } else {
+                    self.open_menu(What::Menu(m), at.monitor, point.0, point.1);
+                }
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
@@ -674,6 +690,14 @@ impl App {
                 self.dirty |= topic::NET;
             }
             Act::RefreshWifi => self.after(Tick::Rescan, 0),
+            Act::WifiAdapter(id) => {
+                self.set_field(None);
+                self.forget_password();
+                (self.st.wifi_open, self.st.wifi_forget, self.st.wifi_show) = (None, None, false);
+                self.st.net.adapter = Some(id);
+                let _ = self.to.net.send(net::Cmd::SelectAdapter(id));
+                self.dirty |= topic::NET | topic::VIEW;
+            }
             Act::Airplane(on) => {
                 self.st.net.airplane = Some(on);
                 if on {
