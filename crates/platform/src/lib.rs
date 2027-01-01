@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod copilot;
 mod counters;
 pub mod desks;
+pub mod dimmer;
 pub mod downloads;
 pub mod drives;
 pub mod files;
@@ -34,6 +35,7 @@ pub mod place;
 pub mod power;
 pub mod privacy;
 pub mod share;
+pub mod sound;
 pub mod sqlite;
 pub mod stats;
 pub mod taskbar;
@@ -44,6 +46,11 @@ pub mod vpn;
 pub mod wallpaper;
 pub mod web;
 pub mod wins;
+
+/// Excludes a window handle from screenshots and screen recordings (`WDA_EXCLUDEFROMCAPTURE`).
+pub(crate) fn win_capture_exclude(hwnd: isize) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(windows::Win32::Foundation::HWND(hwnd as _), windows::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE).is_ok() }
+}
 
 use std::sync::Arc;
 

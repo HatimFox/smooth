@@ -251,6 +251,7 @@ pub enum Slide {
     Recent,
     Distance,
     Size,
+    CompanionVolume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1342,10 +1343,34 @@ impl State {
     pub fn hide_on(&self, monitor: isize) -> Hide {
         self.cfg.bar.hide_on(self.key(monitor))
     }
+    /// Persistent key of a screen (used when assigning the single Companion robot).
+    /// Returns `None` for the primary screen so it naturally follows primary by default.
+    pub fn screen_key(&self, monitor: isize) -> Option<String> {
+        if monitor == self.main {
+            return None;
+        }
+        self.displays.iter().find(|d| d.monitor == monitor).map(|d| d.key.clone())
+    }
+    /// The single monitor currently hosting the Companion robot (docked or floating).
+    /// Defaults to the primary screen (`self.main`) when unset or disconnected.
+    pub fn companion_screen(&self) -> isize {
+        if let Some(key) = self.cfg.companion.screen.as_deref().filter(|k| !k.is_empty()) {
+            if let Some(d) = self.displays.iter().find(|d| d.key == key && (self.bars.is_empty() || self.bars.contains(&d.monitor))) {
+                return d.monitor;
+            }
+        }
+        if self.main != 0 {
+            self.main
+        } else {
+            self.displays.first().map_or(0, |d| d.monitor)
+        }
+    }
     /// The islands of a screen, from left to right.
+    /// `Island::Companion` always lives on a single screen (`companion_screen()`) and is never duplicated.
     pub fn islands_on(&self, monitor: isize) -> impl Iterator<Item = Island> + '_ {
         let key = self.key(monitor);
-        self.cfg.bar.islands().filter(move |i| self.cfg.bar.is_on(*i, key))
+        let comp = self.companion_screen();
+        self.cfg.bar.islands().filter(move |i| if *i == Island::Companion { monitor == comp } else { self.cfg.bar.is_on(*i, key) })
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
@@ -1432,7 +1457,7 @@ impl State {
     pub fn music(&self) -> Option<&os::media::Track> {
         self.track.as_ref().filter(|t| self.heard(t))
     }
-    fn heard(&self, t: &os::media::Track) -> bool {
+    pub(crate) fn heard(&self, t: &os::media::Track) -> bool {
         self.cfg.pill.music && !self.cfg.pill.quiet.contains(&t.app)
     }
     /// The number of the line that is being sung.
@@ -1754,7 +1779,17 @@ pub mod tests {
         st.cfg.bar.on_screen("tv", |s| (s.hide, s.without) = (Some(Hide::Always), vec![Island::Status]));
         st.only = Some("tv".into());
         assert_eq!((st.hide_on(1), st.hide_on(2), st.only().map(|d| d.monitor)), (Hide::Never, Hide::Always, Some(2)));
-        assert_eq!((st.islands_on(1).count(), st.islands_on(2).count()), (8, 7));
+        // Companion robot appears on the primary screen only (never duplicated on screen 2).
+        assert_eq!((st.islands_on(1).count(), st.islands_on(2).count()), (8, 6));
+        assert!(st.islands_on(1).any(|i| i == Island::Companion));
+        assert!(!st.islands_on(2).any(|i| i == Island::Companion));
+        // Moving the single robot to screen 2 moves it off screen 1.
+        st.cfg.companion.screen = Some("tv".into());
+        assert!(!st.islands_on(1).any(|i| i == Island::Companion));
+        assert!(st.islands_on(2).any(|i| i == Island::Companion));
+        // When screen 2 disconnects, the robot falls back to the primary screen.
+        st.cfg.companion.screen = Some("gone".into());
+        assert!(st.islands_on(1).any(|i| i == Island::Companion));
         // Alone, a screen without a clock would be the only one there is.
         st.displays.remove(0);
         assert_eq!((st.hide_on(2), st.islands_on(2).count(), st.only()), (Hide::Never, 8, None));

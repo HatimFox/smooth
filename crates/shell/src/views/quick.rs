@@ -98,8 +98,7 @@ fn brightness(st: &State, ctx: Ctx) -> Option<(f32, Option<isize>)> {
         let levels: Vec<f32> = st.screens.iter().map(|s| s.level).collect();
         return smooth_core::controls::average_brightness(&levels).map(|avg| (avg, None));
     }
-    let all = || st.screens.first().filter(|_| st.cfg.quick.all_screens);
-    let s = st.screens.iter().find(|s| s.monitor == ctx.monitor).or_else(all)?;
+    let s = st.screens.iter().find(|s| s.monitor == ctx.monitor).or_else(|| st.screens.iter().find(|s| s.monitor == st.main)).or_else(|| st.screens.first())?;
     Some((s.level, Some(s.monitor)))
 }
 
@@ -108,13 +107,12 @@ fn brightness_controls_single_and_multi_screen_cleanly() {
     let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
     let mut st = State::new(Default::default(), look);
     let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
-    st.screens.push(smooth_platform::power::Screen { monitor: 2, name: "A".into(), level: 0.5 });
-    assert!(brightness(&st, ctx).is_none());
-    st.cfg.quick.all_screens = true;
+    // Even on an external screen without DDC/CI support (monitor 1), keep the slider visible for the laptop screen (monitor 2).
+    st.screens.push(smooth_platform::power::Screen { monitor: 2, name: "A".into(), level: 0.5, software: false });
     assert_eq!(brightness(&st, ctx), Some((0.5, Some(2))));
-    st.cfg.quick.all_screens = false;
-    st.screens.push(smooth_platform::power::Screen { monitor: 1, name: "B".into(), level: 0.3 });
-    // With multiple screens, master slider averages all monitors and targets all (`None`).
+    st.screens.push(smooth_platform::power::Screen { monitor: 1, name: "B".into(), level: 0.3, software: true });
+    // With multiple screens, master slider averages all monitors and targets all (`None`) safely
+    // (hardware monitors via panel/HDR/DDC, unsupported monitors like Odyssey via software dimming).
     let (avg, target) = brightness(&st, ctx).unwrap();
     assert!((avg - 0.4).abs() < 1e-6 && target.is_none());
 }
@@ -918,7 +916,7 @@ fn displays(ui: &mut Ui, mut a: Rect) {
         let mut r = a.cut_top(56.0).inset(4.0, 2.0);
         let name = if s.name.is_empty() { tr("Display {}").replace("{}", &(idx + 1).to_string()) } else { s.name.clone() };
         let i = r.cut_left(32.0).center(30.0, 30.0);
-        ui.p.icon(g::SCREEN, i, 18.0, c.dim);
+        ui.p.icon(if s.software { g::CONTRAST } else { g::SCREEN }, i, 18.0, c.dim);
         r.cut_left(12.0);
         let mut top = r.cut_top(24.0);
         ui.right(&percent(s.level), top.cut_right(54.0), 11.5, 400, c.dim);

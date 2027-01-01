@@ -453,7 +453,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "home.remind_minutes",
             "home.ring",
         ],
-        Page::Quick => &["quick.tiles", "quick.percent", "quick.all_screens", "quick.chime", "quick.drives"],
+        Page::Quick => &["quick.tiles", "quick.percent", "quick.all_screens", "quick.external_brightness", "quick.chime", "quick.drives"],
         Page::Search => &[
             "search.engine",
             "search.files",
@@ -492,6 +492,8 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "companion.follow_mouse",
             "companion.stickers",
             "companion.reactions",
+            "companion.sounds",
+            "companion.sound_volume",
             "companion.floating",
             "companion.hide_from_capture",
             "companion.click_through",
@@ -1042,6 +1044,7 @@ fn quick(l: &mut List) {
     l.section(tr("Sliders"));
     l.toggle(tr("Show percentages"), "", st.cfg.quick.percent, |c| c.quick.percent ^= true);
     l.toggle(tr("One brightness slider for all screens"), "", st.cfg.quick.all_screens, |c| c.quick.all_screens ^= true);
+    l.toggle(tr("External monitor brightness"), tr("Turn off if an external monitor flickers or powers off"), st.cfg.quick.external_brightness, |c| c.quick.external_brightness ^= true);
     l.toggle(tr("Sound after changing the volume"), "", st.cfg.quick.chime, |c| c.quick.chime ^= true);
 }
 
@@ -1253,6 +1256,16 @@ fn companion(l: &mut List) {
     l.toggle(tr("Follow pointer"), tr("Looks towards your mouse when idle"), cfg.companion.follow_mouse, |c| c.companion.follow_mouse ^= true);
     l.toggle(tr("Stickers"), tr("Show expressive vector bubbles for reactions"), cfg.companion.stickers, |c| c.companion.stickers ^= true);
     l.toggle(tr("Reactions"), tr("React to music, notifications, weather, focus and actions"), cfg.companion.reactions, |c| c.companion.reactions ^= true);
+    l.toggle(tr("Sounds"), tr("Play gentle interactive sounds for reactions and games"), cfg.companion.sounds, |c| {
+        c.companion.sounds ^= true;
+        if !c.companion.sounds {
+            smooth_platform::sound::stop();
+        }
+    });
+    if cfg.companion.sounds {
+        let vol = cfg.companion.sound_volume.clamp(10, 100);
+        l.amount(tr("Sound volume"), &format!("{vol}%"), (vol as f32 - 10.0) / 90.0, Slide::CompanionVolume);
+    }
     l.toggle(tr("Float on screen"), tr("Move the companion and its chat window freely anywhere on screen"), cfg.companion.floating, |c| {
         c.companion.floating ^= true;
         if !c.companion.floating {
@@ -1548,6 +1561,8 @@ mod tests {
             "companion.float_y",
             "companion.panel_x",
             "companion.panel_y",
+            "companion.screen",
+            "quick.software_levels",
         ];
         let on_pages = reset(Page::About).1;
         let mut all: Vec<&str> = on_pages.iter().chain(&stays).copied().collect();

@@ -165,6 +165,8 @@ pub struct Screen {
     pub monitor: isize,
     pub name: String,
     pub level: f32,
+    /// `true` when dimmed via a safe click-through software overlay instead of DDC/CI hardware commands.
+    pub software: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
@@ -172,6 +174,8 @@ pub enum Cmd {
     Set(isize, f32),
     /// Adjust every controllable monitor together to `level`.
     SetAll(f32),
+    /// Enable or disable DDC/CI brightness control for external (non-HDR) monitors.
+    External(bool),
 }
 
 const QUERY: u32 = 0x23_0498;
@@ -221,6 +225,27 @@ fn ranges() -> &'static std::sync::Mutex<std::collections::HashMap<isize, (u32, 
     static RANGES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<isize, (u32, u32)>>> = std::sync::OnceLock::new();
     RANGES.get_or_init(Default::default)
 }
+/// Returns `true` when an external monitor is known to crash, blank, or power off on DDC/CI brightness commands (VCP `0x10`),
+/// notably modern Samsung Odyssey gaming/OLED monitors. Built-in laptop panels and Windows HDR white-level sliders remain unaffected.
+pub fn ddc_unsafe(label: &str, path: &str) -> bool {
+    let l = label.to_ascii_lowercase();
+    if l.contains("odyssey") {
+        return true;
+    }
+    let p = path.to_ascii_uppercase();
+    let u = label.to_ascii_uppercase();
+    let is_samsung = p.contains("SAM") || u.contains("SAMSUNG");
+    if is_samsung {
+        const ODYSSEY_CODES: &[&str] = &[
+            "S27BG", "S32BG", "S27CG", "S32CG", "S27DG", "S32DG", "S34DG", "S49CG", "S49DG", "S49AG", "S57CG", "LS27BG", "LS32BG", "LS27CG", "LS32CG", "LS27DG", "LS32DG", "LS34DG", "LS49CG",
+            "LS49DG", "LS49AG", "LS57CG", "C27G", "C32G", "C49G", "C27RG", "C49RG", "LC27G", "LC32G", "LC49G",
+        ];
+        if ODYSSEY_CODES.iter().any(|code| u.contains(code) || p.contains(code)) {
+            return true;
+        }
+    }
+    false
+}
 /// A monitor on a cable, through DDC/CI. Each call takes tens of milliseconds.
 fn external(id: isize, set: Option<f32>) -> Option<f32> {
     unsafe {
@@ -231,6 +256,11 @@ fn external(id: isize, set: Option<f32>) -> Option<f32> {
         GetPhysicalMonitorsFromHMONITOR(m, &mut v).ok()?;
         let mut out = None;
         for p in &v {
+            let raw_desc = p.szPhysicalMonitorDescription;
+            let desc = crate::util::text(&raw_desc);
+            if ddc_unsafe(&desc, "") {
+                continue;
+            }
             let h = p.hPhysicalMonitor;
             // While a slider is dragged there is no time to ask again. Two monitors that show the same can differ.
             let known = ranges().lock().ok().and_then(|r| r.get(&id).copied()).filter(|_| v.len() == 1);
@@ -247,8 +277,9 @@ fn external(id: isize, set: Option<f32>) -> Option<f32> {
                     r.insert(id, (lo, hi));
                 }
                 if let Some(x) = set {
-                    SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32);
-                    out = set;
+                    if SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32) != 0 {
+                        out = set;
+                    }
                 }
             }
         }
@@ -407,21 +438,32 @@ fn hdr(m: isize, set: Option<f32>) -> Option<f32> {
 }
 
 /// The laptop panel is asked as such first; everything else only by way of its own cable, never by way of the panel.
-fn level(m: isize, own: Option<isize>, set: Option<f32>) -> Option<f32> {
-    (own == Some(m)).then(|| panel(set)).flatten().or_else(|| hdr(m, set)).or_else(|| external(m, set))
+/// DDC/CI is skipped when disabled by user preference or for monitors known to power off/crash on VCP `0x10`.
+fn level(m: isize, own: Option<isize>, set: Option<f32>, allow_ddc: bool) -> Option<f32> {
+    (own == Some(m)).then(|| panel(set)).flatten().or_else(|| hdr(m, set)).or_else(|| allow_ddc.then(|| external(m, set)).flatten())
 }
 
 pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     crate::util::thread("brightness", move || {
         let mut screens: Vec<Screen> = vec![];
+        let mut external_ok = true;
         let own = |all: &[crate::util::Monitor]| own_panel(all, built_in_names().as_deref());
+        let ddc_ok = |allow: bool, id: isize, all: &[crate::util::Monitor], labels: &std::collections::HashMap<String, crate::util::MonitorName>| {
+            allow && all.iter().find(|m| m.id == id).and_then(|m| labels.get(&m.name)).is_none_or(|n| !ddc_unsafe(&n.label, &n.path))
+        };
         while let Ok(first) = rx.recv() {
             // A dragged slider sends many values; only the last one for each screen matters.
             let (mut look, mut set, mut set_all) = (false, vec![], None);
             for c in std::iter::once(first).chain(rx.try_iter()) {
                 match c {
                     Cmd::Refresh => look = true,
+                    Cmd::External(on) => {
+                        if external_ok != on {
+                            external_ok = on;
+                            look = true;
+                        }
+                    }
                     Cmd::Set(m, v) => {
                         set_all = None;
                         set.retain(|s: &(isize, f32)| s.0 != m);
@@ -434,22 +476,36 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
                 }
             }
             let mut targets: Vec<(isize, f32)> = match set_all {
-                Some(v) => screens.iter().map(|s| (s.monitor, v)).collect(),
+                Some(v) => screens.iter().filter(|s| !s.software).map(|s| (s.monitor, v)).collect(),
                 None => vec![],
             };
             for (m, v) in set {
+                if screens.iter().any(|s| s.monitor == m && s.software) {
+                    if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
+                        s.level = v;
+                    }
+                    continue;
+                }
                 targets.retain(|s| s.0 != m);
                 targets.push((m, v));
             }
+            if let Some(v) = set_all {
+                for s in screens.iter_mut().filter(|s| s.software) {
+                    s.level = v;
+                }
+            }
             if !targets.is_empty() {
-                let mine = own(&crate::util::monitors());
-                let results: Vec<(isize, f32, bool)> = if targets.len() > 1 {
+                let all = crate::util::monitors();
+                let labels = crate::util::monitor_names();
+                let mine = own(&all);
+                let plan: Vec<(isize, f32, bool)> = targets.into_iter().map(|(m, v)| (m, v, ddc_ok(external_ok, m, &all, &labels))).collect();
+                let results: Vec<(isize, f32, bool)> = if plan.len() > 1 {
                     std::thread::scope(|s| {
-                        let jobs: Vec<_> = targets.iter().map(|&(m, v)| s.spawn(move || (m, v, level(m, mine, Some(v)).is_some()))).collect();
+                        let jobs: Vec<_> = plan.iter().map(|&(m, v, ok_ddc)| s.spawn(move || (m, v, level(m, mine, Some(v), ok_ddc).is_some()))).collect();
                         jobs.into_iter().filter_map(|j| j.join().ok()).collect()
                     })
                 } else {
-                    targets.into_iter().map(|(m, v)| (m, v, level(m, mine, Some(v)).is_some())).collect()
+                    plan.into_iter().map(|(m, v, ok_ddc)| (m, v, level(m, mine, Some(v), ok_ddc).is_some())).collect()
                 };
                 for (m, v, ok) in results {
                     if ok {
@@ -470,22 +526,28 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
                             .enumerate()
                             .map(|(i, m)| {
                                 let id = m.id;
+                                let ok_ddc = ddc_ok(external_ok, id, &all, &labels);
                                 let label = labels.get(&m.name).map(|n| n.label.trim()).filter(|s| !s.is_empty());
                                 let name = label.map(str::to_string).unwrap_or_else(|| format!("Display {}", i + 1));
-                                s.spawn(move || level(id, mine, None).map(|level| Screen { monitor: id, name, level }))
+                                s.spawn(move || match level(id, mine, None, ok_ddc) {
+                                    Some(level) => Screen { monitor: id, name, level, software: false },
+                                    None => Screen { monitor: id, name, level: 1.0, software: true },
+                                })
                             })
                             .collect();
-                        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
+                        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
                     })
                 } else {
                     all.iter()
                         .enumerate()
-                        .filter_map(|(i, m)| {
-                            level(m.id, mine, None).map(|level| {
-                                let label = labels.get(&m.name).map(|n| n.label.trim()).filter(|s| !s.is_empty());
-                                let name = label.map(str::to_string).unwrap_or_else(|| format!("Display {}", i + 1));
-                                Screen { monitor: m.id, name, level }
-                            })
+                        .map(|(i, m)| {
+                            let ok_ddc = ddc_ok(external_ok, m.id, &all, &labels);
+                            let label = labels.get(&m.name).map(|n| n.label.trim()).filter(|s| !s.is_empty());
+                            let name = label.map(str::to_string).unwrap_or_else(|| format!("Display {}", i + 1));
+                            match level(m.id, mine, None, ok_ddc) {
+                                Some(level) => Screen { monitor: m.id, name, level, software: false },
+                                None => Screen { monitor: m.id, name, level: 1.0, software: true },
+                            }
                         })
                         .collect()
                 };
@@ -536,5 +598,15 @@ mod tests {
     #[test]
     fn structures_have_the_size_windows_expects() {
         assert_eq!((size_of::<ColorInfo>(), size_of::<SetWhite>()), (36, 28));
+    }
+    #[test]
+    fn samsung_odyssey_skips_ddc_brightness() {
+        assert!(ddc_unsafe("Odyssey G7", ""));
+        assert!(ddc_unsafe("Samsung Odyssey OLED G8", r"\\?\DISPLAY#SAM7331#..."));
+        assert!(ddc_unsafe("S32BG85", r"\\?\DISPLAY#SAM71B0#..."));
+        assert!(ddc_unsafe("LS27CG51", r"\\?\DISPLAY#SAM7280#..."));
+        assert!(!ddc_unsafe("HP E231", r"\\?\DISPLAY#HWP3063#..."));
+        assert!(!ddc_unsafe("24B31H", r"\\?\DISPLAY#AOC2403#..."));
+        assert!(!ddc_unsafe("Samsung M7", r"\\?\DISPLAY#SAM7100#..."));
     }
 }

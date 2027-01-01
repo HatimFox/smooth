@@ -72,6 +72,7 @@ pub enum AgentAction {
     OpenUrl(String),
     CompanionStyle(CompanionStyle),
     CompanionStickers(bool),
+    CompanionSounds(bool),
     CompanionFollowMouse(bool),
     CompanionFloating(bool),
     CompanionHideFromCapture(bool),
@@ -104,6 +105,7 @@ impl AgentAction {
                 | AgentAction::Quiet(_)
                 | AgentAction::CompanionStyle(_)
                 | AgentAction::CompanionStickers(_)
+                | AgentAction::CompanionSounds(_)
                 | AgentAction::CompanionFollowMouse(_)
                 | AgentAction::CompanionFloating(_)
                 | AgentAction::CompanionHideFromCapture(_)
@@ -744,6 +746,18 @@ fn parse_single_clause(raw: &str, cfg: &Config, ar: bool) -> Option<(AgentAction
         let mins = first_number(&n).unwrap_or(10).clamp(1, 240);
         let msg = if ar { format!("تم ضبط مؤقت لمدة {mins} دقيقة.") } else { format!("Started a {mins}-minute timer.") };
         return Some((AgentAction::CountdownTimer(mins), msg));
+    }
+
+    // 7b. Companion robot sound mute / unmute (checked before system mute so "mute robot" doesn't mute Windows).
+    if has_any(&n, &["companion", "robot", "الروبوت", "المساعد", "الرفيق"]) {
+        if has_any(&n, &["unmute", "فك الكتم", "الغاء الكتم", "شغل صوت", "فعل الصوت", "شغل الصوت", "enable sound", "sound on", "sounds on"]) {
+            let msg = if ar { "تم تشغيل أصوات الروبوت التفاعلية." } else { "Unmuted companion robot sounds." };
+            return Some((AgentAction::CompanionSounds(true), msg.into()));
+        }
+        if has_any(&n, &["mute", "silent", "quiet", "اكتم", "كتم", "صامت", "اسكت", "اوقف صوت", "ايقاف صوت", "sound off", "sounds off", "disable sound"]) {
+            let msg = if ar { "تم كتم أصوات الروبوت." } else { "Muted companion robot sounds." };
+            return Some((AgentAction::CompanionSounds(false), msg.into()));
+        }
     }
 
     // 8. Volume & Brightness.
@@ -3887,5 +3901,9 @@ mod tests {
         assert_eq!(parchis_ar.actions, vec![AgentAction::PlayParchis]);
         let parchis_en = try_execute_command("play parchis", &cfg).unwrap();
         assert_eq!(parchis_en.actions, vec![AgentAction::PlayParchis]);
+        let mute_bot = try_execute_command("اكتم صوت الروبوت", &cfg).unwrap();
+        assert_eq!(mute_bot.actions, vec![AgentAction::CompanionSounds(false)]);
+        let unmute_bot = try_execute_command("unmute robot", &cfg).unwrap();
+        assert_eq!(unmute_bot.actions, vec![AgentAction::CompanionSounds(true)]);
     }
 }

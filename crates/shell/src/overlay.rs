@@ -208,6 +208,8 @@ pub struct Shown {
     pub float_pos: Option<(f32, f32)>,
     /// Live top-left position while dragging the companion chat window across the screen.
     pub panel_pos: Option<(f32, f32)>,
+    /// Live monitor override while dragging the single Companion robot across screens.
+    pub comp_screen: Option<isize>,
     pub cargo: Option<Cargo>,
 }
 
@@ -327,7 +329,49 @@ impl Overlay {
     }
     /// Whether island `i` is currently displayed on this screen.
     fn shows_island(&self, st: &State, i: Island) -> bool {
-        self.side.shows(i) || (i == Island::Companion && st.cfg.companion.floating && self.side != Side::Gone)
+        if i == Island::Companion && st.cfg.companion.floating {
+            self.floating_comp && self.side != Side::Gone
+        } else {
+            self.side.shows(i)
+        }
+    }
+    /// Whether this screen renders a full-width continuous bar backing.
+    pub fn full_bar(&self, st: &State) -> bool {
+        self.whole(st) && st.cfg.bar.backing != Backing::Dock
+    }
+    /// Resting span `(min_along, max_along)` of non-companion islands for dropping a floating robot onto this bar.
+    pub fn dock_span(&self, st: &State) -> Option<(f32, f32)> {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for (i, s) in &self.bar {
+            if (*i == Island::Companion && st.cfg.companion.floating) || !matches!(s.what, What::Island(_)) {
+                continue;
+            }
+            let seat = self.edge.seat((self.ctx.w, self.ctx.h), s.rect);
+            lo = lo.min(seat.at);
+            hi = hi.max(seat.end());
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+    /// Computes `(Zone, after_island)` where a companion dropped at `along_x` on this bar should dock.
+    pub fn companion_drop_slot(&self, st: &State, along_x: f32) -> (smooth_core::config::Zone, Option<Island>) {
+        use smooth_core::config::{Bar, Zone};
+        use smooth_core::layout::{drop_at, Item};
+        let bar = &st.cfg.bar;
+        let item = |i: Island, r: Rect| match i {
+            Island::Pill if self.edge.upright() => Item { kind: i, w: views::bar::pill_slot(st, &self.gfx.shared) },
+            _ => Item { kind: i, w: self.edge.turn((r.w, r.h)).0 },
+        };
+        let rows = Bar::ZONES
+            .map(|z| self.bar.iter().filter(|b| b.0 != Island::Companion && bar.zone(b.0) == Some(z) && matches!(b.1.what, What::Island(_))).map(|b| item(b.0, b.1.rect)).collect::<Vec<_>>());
+        let held = Item { kind: Island::Companion, w: if self.edge.upright() { views::bar::H } else { views::companion::W } };
+        let whole = self.edge.turn((self.ctx.w, self.ctx.h)).0;
+        let x = if layout::mirrored(st) { whole - along_x } else { along_x };
+        let fallback_z = bar.zone(Island::Companion).unwrap_or(Zone::Middle);
+        let fallback_row = Bar::ZONES.iter().position(|z| *z == fallback_z).unwrap_or(1);
+        let to = drop_at([&rows[0], &rows[1], &rows[2]], held, x, (fallback_row, rows[fallback_row].len()), whole, layout::GAP, bar.distance);
+        let after = to.1.checked_sub(1).and_then(|k| rows[to.0].get(k)).map(|it| it.kind);
+        (Bar::ZONES[to.0], after)
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize, covered: bool, game: bool) -> Result<Overlay> {
         let (scale, edge) = (m.scale * st.cfg.general.size / 100.0, st.cfg.bar.edge);
@@ -682,7 +726,8 @@ impl Overlay {
             }
         }
         self.dock_rect = layout::dock_shell(st, self.ctx, &places).filter(|_| !self.alone);
-        let floating_comp_here = st.cfg.companion.floating && st.cfg.bar.zone(Island::Companion).is_some() && (st.main == 0 || self.m.id == st.main);
+        let comp_id = shown.comp_screen.unwrap_or_else(|| st.companion_screen());
+        let floating_comp_here = st.cfg.companion.floating && st.cfg.bar.zone(Island::Companion).is_some() && self.m.id == comp_id;
         self.floating_comp = floating_comp_here;
         if floating_comp_here {
             let (fx, fy) = shown.float_pos.unwrap_or((st.cfg.companion.float_x, st.cfg.companion.float_y));
@@ -1378,7 +1423,7 @@ impl Overlay {
             self.unseen |= !was.shows(Island::Pill) && self.alone != alone;
             self.alone = alone;
         }
-        let was_shown = |i: Island| was.shows(i) || (i == Island::Companion && st.cfg.companion.floating && was != Side::Gone);
+        let was_shown = |i: Island| if i == Island::Companion && st.cfg.companion.floating { self.floating_comp && was != Side::Gone } else { was.shows(i) };
         let now_shown = |i: Island| self.shows_island(st, i);
         let time = self.carry(st, motion, from, |i| Some(now_shown(i)).filter(|on| *on != was_shown(i)));
         if side == Side::Gone {

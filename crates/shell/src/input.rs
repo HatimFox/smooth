@@ -63,10 +63,11 @@ pub enum Grab {
     Rim(Island, f32, f32),
     /// An island being moved, and how far from its middle it is held.
     Island(Island, f32),
-    /// The floating companion pill being dragged freely in 2D anywhere on the screen.
+    /// The floating companion pill being dragged freely in 2D anywhere across screens.
     FloatCompanion {
         dx: f32,
         dy: f32,
+        moved: bool,
     },
     /// The companion chat window being dragged freely by its header bar anywhere on the screen.
     FloatPanel {
@@ -271,9 +272,9 @@ impl App {
                         self.feel(n, Slot::Bar(Island::Companion), place, None);
                         if let Some(surf) = self.screens[n].surface(Slot::Bar(Island::Companion)) {
                             let (dx, dy) = (px - surf.rect.x, py - surf.rect.y);
-                            self.grab = Grab::FloatCompanion { dx, dy };
+                            self.grab = Grab::FloatCompanion { dx, dy, moved: true };
                             self.companion_drag_start(x, y);
-                            self.drag_floating_companion(n, x - dx, y - dy, x, y);
+                            self.drag_floating_companion(n, dx, dy);
                         }
                     }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && self.can_drag(n, *i) => {
@@ -322,13 +323,16 @@ impl App {
                 }
             }
             Grab::Island(i, grip) => self.drag_island(n, *i, at - grip),
-            Grab::FloatCompanion { dx, dy } => {
-                let (dx, dy) = (*dx, *dy);
-                self.drag_floating_companion(n, x - dx, y - dy, x, y);
+            Grab::FloatCompanion { dx, dy, moved } => {
+                let (dx, dy, moved) = (*dx, *dy, *moved);
+                if !moved {
+                    self.grab = Grab::FloatCompanion { dx, dy, moved: true };
+                }
+                self.drag_floating_companion(n, dx, dy);
             }
             Grab::FloatPanel { dx, dy } => {
                 let (dx, dy) = (*dx, *dy);
-                self.drag_floating_panel(n, x - dx, y - dy);
+                self.drag_floating_panel(n, dx, dy);
             }
             Grab::Window | Grab::Beside => {}
             Grab::Tray => self.drag_tray(),
@@ -928,13 +932,46 @@ impl App {
             Grab::Island(i, _) => {
                 self.shown.held = None;
                 if i == Island::Companion {
+                    let dest_key = self.st.screen_key(self.screens[n].m.id);
+                    self.set(move |c| c.companion.screen = dest_key);
                     self.companion_drag_end();
                 }
                 self.dirty |= topic::VIEW;
             }
-            Grab::FloatCompanion { .. } => {
-                if let Some((nx, ny)) = self.shown.float_pos.take() {
+            Grab::FloatCompanion { moved, .. } => {
+                let (sx, sy) = self.last;
+                let dest = self.screen_at(sx, sy).unwrap_or(n);
+                let dest_id = self.screens[dest].m.id;
+                let dest_key = self.st.screen_key(dest_id);
+                let off = self.screens[dest].off_edge((sx, sy)) as f32 / self.screens[dest].scale;
+                let along = self.screens[dest].along((sx, sy));
+                let strip = crate::layout::strip(&self.st);
+                let full_bar = self.screens[dest].full_bar(&self.st);
+                let span = self.screens[dest].dock_span(&self.st);
+                let dock = moved && self.screens[dest].side == Side::Here && !self.game && smooth_core::companion::should_dock_on_bar(off, strip, along, span, full_bar);
+                let float_pos = self.shown.float_pos.take();
+                self.shown.comp_screen = None;
+                if dock {
+                    let (zone, after) = self.screens[dest].companion_drop_slot(&self.st, along);
+                    self.shown.panel_pos = None;
+                    if let Some(p) = self.shown.panel.as_mut().filter(|p| p.what == What::Companion) {
+                        p.monitor = dest_id;
+                    }
                     self.set(move |c| {
+                        c.companion.floating = false;
+                        c.companion.click_through = false;
+                        c.companion.panel_x = None;
+                        c.companion.panel_y = None;
+                        c.companion.screen = dest_key;
+                        c.bar.move_to(Island::Companion, zone, after);
+                    });
+                } else if let Some((nx, ny)) = float_pos {
+                    if let Some(p) = self.shown.panel.as_mut().filter(|p| p.what == What::Companion) {
+                        p.monitor = dest_id;
+                    }
+                    self.set(move |c| {
+                        c.companion.floating = true;
+                        c.companion.screen = dest_key;
                         c.companion.float_x = nx;
                         c.companion.float_y = ny;
                         c.companion.panel_x = None;
@@ -945,9 +982,14 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::FloatPanel { .. } => {
+                let (sx, sy) = self.last;
+                let dest = self.shown.comp_screen.and_then(|id| self.screens.iter().position(|s| s.m.id == id)).or_else(|| self.screen_at(sx, sy)).unwrap_or(n);
+                let dest_key = self.st.screen_key(self.screens[dest].m.id);
                 let pill = self.shown.float_pos.take();
+                self.shown.comp_screen = None;
                 if let Some((nx, ny)) = self.shown.panel_pos.take() {
                     self.set(move |c| {
+                        c.companion.screen = dest_key;
                         c.companion.panel_x = Some(nx);
                         c.companion.panel_y = Some(ny);
                         if let Some((fx, fy)) = pill {
@@ -1001,12 +1043,14 @@ impl App {
             }
             Grab::FloatCompanion { .. } => {
                 self.shown.float_pos = None;
+                self.shown.comp_screen = None;
                 self.companion_drag_end();
                 self.dirty |= topic::VIEW;
             }
             Grab::FloatPanel { .. } => {
                 self.shown.panel_pos = None;
                 self.shown.float_pos = None;
+                self.shown.comp_screen = None;
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => {
@@ -1046,17 +1090,30 @@ impl App {
                 self.dirty |= topic::SOUND;
             }
             Slide::Brightness(None) => {
+                let mut any_soft = false;
                 for x in &mut self.st.screens {
                     x.level = v;
+                    any_soft |= x.software;
+                }
+                if any_soft {
+                    self.sync_dimmers();
                 }
                 self.st.brightness_hint = Some(Instant::now() + Duration::from_millis(1200));
                 let _ = self.to.light.send(smooth_platform::power::Cmd::SetAll(v));
                 self.dirty |= topic::SOUND | topic::POWER;
             }
             Slide::Brightness(Some(m)) => {
+                let mut hit_soft = false;
                 for x in self.st.screens.iter_mut().filter(|x| x.monitor == *m) {
                     x.level = v;
-                    let _ = self.to.light.send(smooth_platform::power::Cmd::Set(x.monitor, v));
+                    if x.software {
+                        hit_soft = true;
+                    } else {
+                        let _ = self.to.light.send(smooth_platform::power::Cmd::Set(x.monitor, v));
+                    }
+                }
+                if hit_soft {
+                    self.sync_dimmers();
                 }
                 self.st.brightness_hint = Some(Instant::now() + Duration::from_millis(1200));
                 self.dirty |= topic::SOUND | topic::POWER;
@@ -1079,6 +1136,7 @@ impl App {
             Slide::Shadows => self.set(|c| c.look.shadows = (v * 20.0).round() * 5.0),
             Slide::Corners => self.set(|c| c.look.corners = (v * 20.0).round() * 5.0),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
+            Slide::CompanionVolume => self.set(|c| c.companion.sound_volume = (10.0 + 90.0 * v).round().clamp(10.0, 100.0) as u8),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
@@ -1092,6 +1150,8 @@ impl App {
             (Slide::Volume, _) if self.st.cfg.quick.chime => {
                 let _ = self.to.audio.send(audio::Cmd::Chime);
             }
+            (Slide::CompanionVolume, _) => self.companion_play_sound(smooth_core::robot_sound::RobotCue::Hello, true),
+            (Slide::Brightness(_), _) => self.persist_software_levels(),
             _ => {}
         }
     }
@@ -1169,9 +1229,13 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
-    /// Can this island be dragged now? The settings may stay open meanwhile: they are what says that it can.
+    /// Can this island be dragged now? The Companion robot can never be locked by layout lock.
     fn can_drag(&self, n: usize, i: Island) -> bool {
-        !self.st.cfg.bar.locked && self.screens[n].side == Side::Here && self.is_island(n, Slot::Bar(i)) && (self.soft || self.panel().is_none_or(in_the_middle))
+        (i == Island::Companion || !self.st.cfg.bar.locked) && self.screens[n].side == Side::Here && self.is_island(n, Slot::Bar(i)) && (self.soft || self.panel().is_none_or(in_the_middle))
+    }
+    /// Finds the screen index containing desktop pixel `(sx, sy)`.
+    fn screen_at(&self, sx: i32, sy: i32) -> Option<usize> {
+        self.screens.iter().position(|s| (s.m.x..s.m.x + s.m.w).contains(&sx) && (s.m.y..s.m.y + s.m.h).contains(&sy))
     }
     /// Take an island that was pressed at `px`; it stays under the pointer the way it was taken.
     fn take_island(&mut self, n: usize, i: Island, px: f32, x: f32) {
@@ -1200,9 +1264,9 @@ impl App {
         if self.st.cfg.companion.floating {
             if let Some(surf) = self.screens[n].surface(Slot::Bar(Island::Companion)) {
                 let (dx, dy) = (px - surf.rect.x, py - surf.rect.y);
-                self.grab = Grab::FloatCompanion { dx, dy };
+                self.grab = Grab::FloatCompanion { dx, dy, moved: false };
                 self.companion_drag_start(x, y);
-                self.drag_floating_companion(n, x - dx, y - dy, x, y);
+                self.drag_floating_companion(n, dx, dy);
             }
             return;
         }
@@ -1211,29 +1275,97 @@ impl App {
         self.companion_drag_start(x, y);
         self.take_island(n, Island::Companion, from, at);
     }
-    fn drag_floating_companion(&mut self, n: usize, raw_x: f32, raw_y: f32, ptr_x: f32, ptr_y: f32) {
-        let ctx = self.screens[n].ctx;
-        let r = smooth_core::companion::floating_pill_rect(ctx.w, ctx.h, crate::views::companion::W, crate::views::bar::H, raw_x.max(0.0), raw_y.max(0.0), crate::layout::MARGIN);
+    fn drag_floating_companion(&mut self, n: usize, dx: f32, dy: f32) {
+        let (sx, sy) = self.last;
+        let dest = self.screen_at(sx, sy).unwrap_or(n);
+        let dest_id = self.screens[dest].m.id;
+        let (px, py) = self.screens[dest].desktop_point(sx, sy);
+        let switched = self.shown.comp_screen.unwrap_or_else(|| self.st.companion_screen()) != dest_id;
+        self.shown.comp_screen = Some(dest_id);
+        let ctx = self.screens[dest].ctx;
+        let r = smooth_core::companion::floating_pill_rect(ctx.w, ctx.h, crate::views::companion::W, crate::views::bar::H, (px - dx).max(0.0), (py - dy).max(0.0), crate::layout::MARGIN);
         self.shown.float_pos = Some((r.x, r.y));
-        self.companion_drag_move(ptr_x, ptr_y);
+        if switched {
+            if let Some(p) = self.shown.panel.as_mut().filter(|p| p.what == What::Companion) {
+                p.monitor = dest_id;
+                self.shown.panel_pos = None;
+            }
+            self.companion_drag_reanchor(px, py);
+            self.look_around();
+        } else {
+            self.companion_drag_move(px, py);
+        }
         self.dirty |= topic::VIEW;
     }
-    fn drag_floating_panel(&mut self, n: usize, raw_x: f32, raw_y: f32) {
-        let ctx = self.screens[n].ctx;
+    fn drag_floating_panel(&mut self, n: usize, dx: f32, dy: f32) {
+        let (sx, sy) = self.last;
+        let dest = self.screen_at(sx, sy).unwrap_or(n);
+        let dest_id = self.screens[dest].m.id;
+        let (px, py) = self.screens[dest].desktop_point(sx, sy);
+        let switched = self.shown.comp_screen.unwrap_or_else(|| self.st.companion_screen()) != dest_id;
+        self.shown.comp_screen = Some(dest_id);
+        let ctx = self.screens[dest].ctx;
         let (pw, ph) = crate::views::companion::panel_size(ctx);
-        let r = smooth_core::companion::floating_panel_rect(ctx.w, ctx.h, pw, ph, rect(0.0, 0.0, 0.0, 0.0), Some((raw_x, raw_y)), crate::layout::MARGIN);
+        let r = smooth_core::companion::floating_panel_rect(ctx.w, ctx.h, pw, ph, rect(0.0, 0.0, 0.0, 0.0), Some((px - dx, py - dy)), crate::layout::MARGIN);
         self.shown.panel_pos = Some((r.x, r.y));
         if self.st.cfg.companion.floating {
             let pill = smooth_core::companion::pill_for_panel(ctx.w, ctx.h, crate::views::companion::W, crate::views::bar::H, r, crate::layout::MARGIN);
             self.shown.float_pos = Some((pill.x, pill.y));
         }
+        if switched {
+            if let Some(p) = self.shown.panel.as_mut().filter(|p| p.what == What::Companion) {
+                p.monitor = dest_id;
+            }
+            self.look_around();
+        }
         self.dirty |= topic::VIEW;
     }
     /// The island is held with its middle at `x`, and the others make room where it would go.
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
+        // Pulling the Companion robot off the taskbar (or onto another screen) detaches it straight into floating mode.
+        if i == Island::Companion {
+            let (sx, sy) = self.last;
+            let dest = self.screen_at(sx, sy).unwrap_or(n);
+            let off = self.screens[n].off_edge((sx, sy)) as f32 / self.screens[n].scale;
+            let strip = crate::layout::strip(&self.st);
+            if smooth_core::companion::should_undock_from_bar(off, strip, dest == n) {
+                let (dx, dy) = (crate::views::companion::W / 2.0, crate::views::bar::H / 2.0);
+                let dest_id = self.screens[dest].m.id;
+                let dest_key = self.st.screen_key(dest_id);
+                let (px, py) = self.screens[dest].desktop_point(sx, sy);
+                let ctx = self.screens[dest].ctx;
+                let r = smooth_core::companion::floating_pill_rect(ctx.w, ctx.h, crate::views::companion::W, crate::views::bar::H, (px - dx).max(0.0), (py - dy).max(0.0), crate::layout::MARGIN);
+                self.shown.held = None;
+                self.shown.comp_screen = Some(dest_id);
+                self.shown.float_pos = Some((r.x, r.y));
+                let (fx, fy) = (r.x, r.y);
+                self.set(move |c| {
+                    c.companion.floating = true;
+                    c.companion.screen = dest_key;
+                    c.companion.float_x = fx;
+                    c.companion.float_y = fy;
+                    c.companion.panel_x = None;
+                    c.companion.panel_y = None;
+                });
+                if let Some(p) = self.shown.panel.as_mut().filter(|p| p.what == What::Companion) {
+                    p.monitor = dest_id;
+                    self.shown.panel_pos = None;
+                }
+                self.grab = Grab::FloatCompanion { dx, dy, moved: true };
+                if dest != n {
+                    self.companion_drag_reanchor(px, py);
+                } else {
+                    self.companion_drag_move(px, py);
+                }
+                self.look_around();
+                self.dirty |= topic::VIEW;
+                return;
+            }
+        }
         self.shown.held = Some((self.screens[n].m.id, i, x));
         if i == Island::Companion {
-            self.companion_drag_move(x, 0.0);
+            let (px, py) = self.screens[n].desktop_point(self.last.0, self.last.1);
+            self.companion_drag_move(px, py);
         }
         self.dirty |= topic::VIEW;
         let (s, bar) = (&self.screens[n], &self.st.cfg.bar);

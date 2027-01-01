@@ -1104,7 +1104,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.desks.shown = 1;
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
-    st.screens = vec![os::power::Screen { monitor: 1, name: "DELL U2723QE".into(), level: 0.7 }];
+    st.screens = vec![os::power::Screen { monitor: 1, name: "DELL U2723QE".into(), level: 0.7, software: false }];
     st.displays = [(1, "DELL U2723QE"), (2, "LG ULTRAGEAR (1)"), (3, "LG ULTRAGEAR (2)")].map(|(monitor, name)| Display { monitor, key: name.into(), name: name.into() }).to_vec();
     st.bars = vec![1, 2, 3];
     st.mode = Some(os::power::Mode::Balanced);

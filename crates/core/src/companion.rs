@@ -266,6 +266,19 @@ pub fn notification_gaze(companion_cx: f32, target_cx: f32, pill_above: bool) ->
     (gx, gy)
 }
 
+/// Computes a full 2D alert gaze `[-1.0, 1.0]` from the companion centre toward a notification
+/// target (corner card or pill), so floating companions look up, down, left, right, or diagonally.
+pub fn notification_gaze_2d(companion_cx: f32, companion_cy: f32, target_cx: f32, target_cy: f32) -> (f32, f32) {
+    let dx = target_cx - companion_cx;
+    let dy = target_cy - companion_cy;
+    let dist = dx.hypot(dy);
+    if dist < 4.0 {
+        return (0.0, -0.22);
+    }
+    let strength = (dist / (dist + 40.0)).max(0.75);
+    ((dx / dist * strength).clamp(-1.0, 1.0), (dy / dist * strength).clamp(-1.0, 1.0))
+}
+
 /// Computes the clamped logical rectangle for the floating companion pill on a screen of size `screen_w` × `screen_h`.
 /// Negative `saved_x`/`saved_y` selects a default spot near the bottom-right corner above the taskbar.
 pub fn floating_pill_rect(screen_w: f32, screen_h: f32, pill_w: f32, pill_h: f32, saved_x: f32, saved_y: f32, margin: f32) -> Rect {
@@ -277,6 +290,21 @@ pub fn floating_pill_rect(screen_w: f32, screen_h: f32, pill_w: f32, pill_h: f32
         (saved_x.clamp(margin, max_x), saved_y.clamp(margin, max_y))
     };
     rect(x.round(), y.round(), pill_w, pill_h)
+}
+
+/// Returns `true` when a docked companion dragged to `off_edge_logical` (or onto another monitor)
+/// should detach from the taskbar and become floating.
+pub fn should_undock_from_bar(off_edge_logical: f32, strip_logical: f32, same_screen: bool) -> bool {
+    !same_screen || off_edge_logical > strip_logical + 22.0
+}
+
+/// Returns `true` when a floating companion dropped at `(off_edge_logical, along_logical)` lies
+/// on the taskbar strip and should dock back into the bar.
+pub fn should_dock_on_bar(off_edge_logical: f32, strip_logical: f32, along_logical: f32, span: Option<(f32, f32)>, full_bar: bool) -> bool {
+    if off_edge_logical > strip_logical + 6.0 {
+        return false;
+    }
+    full_bar || span.is_some_and(|(lo, hi)| along_logical >= lo - 36.0 && along_logical <= hi + 36.0)
 }
 
 /// Computes the clamped logical rectangle for the floating companion chat window.
@@ -414,7 +442,23 @@ pub struct Companion {
     has_acted: bool,
     last_action_ms: u64,
     last_action_style: u8,
+    cursor_watch_until_ms: u64,
+    cursor_cooldown_until_ms: u64,
+    wander_anchor: (f32, f32),
+    wander_steps: u8,
+    wander_next_shift: u8,
     seed: u32,
+}
+
+/// Decision returned by [`Companion::poll_cursor_watch`] for organic, intermittent mouse tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorWatch {
+    /// Actively following the global cursor during a short attention burst.
+    Follow,
+    /// Attention burst just ended; relax gaze back toward center.
+    Relax,
+    /// Resting between bursts; ignore distant cursor movement.
+    Ignore,
 }
 
 impl Default for Companion {
@@ -452,6 +496,11 @@ impl Default for Companion {
             has_acted: false,
             last_action_ms: 0,
             last_action_style: 0,
+            cursor_watch_until_ms: 0,
+            cursor_cooldown_until_ms: 0,
+            wander_anchor: (0.0, 0.0),
+            wander_steps: 0,
+            wander_next_shift: 0,
             seed: 0x5EED_CAFE,
         }
     }
@@ -537,12 +586,12 @@ impl Companion {
     }
 
     /// Organic delay until the next low-frequency autonomous behaviour tick:
-    /// lively (3.8s–7.4s) during the day, calmer (6.2s–11.2s) late at night.
+    /// lively (2.4s–4.8s) during the day, calmer (6.2s–11.2s) late at night.
     pub fn next_interval_ms(&mut self) -> u64 {
         if self.late_night {
             6200 + (self.next_rand() as u64 % 5000)
         } else {
-            3800 + (self.next_rand() as u64 % 3600)
+            2400 + (self.next_rand() as u64 % 2400)
         }
     }
 
@@ -564,33 +613,33 @@ impl Companion {
         // Stay calm and non-distracting while a Focus / Pomodoro session is running.
         if self.mood == Mood::Focus {
             let roll = self.next_rand() % 100;
-            return if roll < 58 {
+            return if roll < 46 {
                 Pulse::Blink
-            } else if roll < 76 {
+            } else if roll < 60 {
                 Pulse::DoubleBlink
-            } else if roll < 90 && follow_mouse {
+            } else if roll < 72 && follow_mouse {
                 Pulse::GlanceCursor
             } else {
-                Pulse::LookAround(0.0, 0.0)
+                let (gx, gy) = self.pick_wander_gaze();
+                Pulse::LookAround(gx, gy)
             };
         }
         let roll = self.next_rand() % 100;
-        if has_weather && reactions && self.weather_cooldown == 0 && roll < 8 {
+        if has_weather && reactions && self.weather_cooldown == 0 && roll < 7 {
             self.weather_cooldown = WEATHER_COOLDOWN_PULSES;
             self.last_pulse_kind = 10;
             return Pulse::Weather;
         }
 
         if !reactions {
-            return if roll < 42 {
+            return if roll < 32 {
                 Pulse::Blink
-            } else if roll < 58 {
+            } else if roll < 44 {
                 Pulse::DoubleBlink
-            } else if roll < 82 && follow_mouse {
+            } else if roll < 62 && follow_mouse {
                 Pulse::GlanceCursor
             } else {
-                let spots = [(-0.65, -0.25), (0.65, -0.25), (-0.45, 0.10), (0.45, 0.10), (0.0, -0.35), (0.0, 0.0)];
-                let (gx, gy) = spots[(self.next_rand() as usize) % spots.len()];
+                let (gx, gy) = self.pick_wander_gaze();
                 Pulse::LookAround(gx, gy)
             };
         }
@@ -598,15 +647,14 @@ impl Companion {
         // Late at night (23:00–06:00), resting eyes stay normal (`Calm`), while the most frequent
         // autonomous reactions are tired/drowsy moments, yawns, and fighting-sleep head-nods.
         if self.late_night {
-            if roll < 16 {
+            if roll < 14 {
                 return Pulse::Blink;
-            } else if roll < 24 {
+            } else if roll < 21 {
                 return Pulse::DoubleBlink;
-            } else if roll < 34 && follow_mouse {
+            } else if roll < 30 && follow_mouse {
                 return Pulse::GlanceCursor;
-            } else if roll < 41 {
-                let spots = [(-0.45, 0.05), (0.45, 0.05), (-0.30, 0.15), (0.30, 0.15), (0.0, 0.10)];
-                let (gx, gy) = spots[(self.next_rand() as usize) % spots.len()];
+            } else if roll < 48 {
+                let (gx, gy) = self.pick_wander_gaze();
                 return Pulse::LookAround(gx, gy);
             } else {
                 let mut kind: u8 = if roll < 61 {
@@ -640,30 +688,29 @@ impl Companion {
             }
         }
 
-        if roll < 18 {
+        if roll < 14 {
             Pulse::Blink
-        } else if roll < 25 {
+        } else if roll < 20 {
             Pulse::DoubleBlink
-        } else if roll < 42 && follow_mouse {
+        } else if roll < 32 && follow_mouse {
             Pulse::GlanceCursor
-        } else if roll < 53 {
-            let spots = [(-0.65, -0.25), (0.65, -0.25), (-0.45, 0.10), (0.45, 0.10), (0.0, -0.35), (0.0, 0.0)];
-            let (gx, gy) = spots[(self.next_rand() as usize) % spots.len()];
+        } else if roll < 60 {
+            let (gx, gy) = self.pick_wander_gaze();
             Pulse::LookAround(gx, gy)
         } else {
             // Varied spontaneous Vector-like expressive reactions (anti-repeat so it feels genuinely alive).
-            let mut kind: u8 = if roll < 65 {
-                1 // WarmSmile (12%)
-            } else if roll < 74 {
-                2 // PlayfulWink (9%)
-            } else if roll < 81 {
-                3 // CuriousTilt (7%)
-            } else if roll < 87 {
-                4 // Giggle (6%)
-            } else if roll < 92 {
+            let mut kind: u8 = if roll < 70 {
+                1 // WarmSmile (10%)
+            } else if roll < 77 {
+                2 // PlayfulWink (7%)
+            } else if roll < 83 {
+                3 // CuriousTilt (6%)
+            } else if roll < 88 {
+                4 // Giggle (5%)
+            } else if roll < 93 {
                 5 // ScanAround (5%)
             } else if roll < 96 {
-                6 // Yawn (4%)
+                6 // Yawn (3%)
             } else if roll < 98 {
                 7 // SurprisedGlance (2%)
             } else {
@@ -772,10 +819,92 @@ impl Companion {
 
     /// Aims the companion's gaze at `(gx, gy)` while awake; strictly ignored while asleep so
     /// sleeping eyes never chase the cursor before waking up.
+    /// Opens a brief, natural cursor-tracking attention burst (`2.4s..=5.0s`).
+    pub fn start_cursor_watch(&mut self, now_ms: u64) {
+        let dur = 2_400 + (self.next_rand() as u64 % 2_600);
+        self.cursor_watch_until_ms = now_ms.saturating_add(dur);
+        self.cursor_cooldown_until_ms = self.cursor_watch_until_ms;
+    }
+
+    /// Returns whether the robot is currently interested in following the global cursor.
+    /// Avoids constant staring: follows only in short bursts when it feels like it, then rests.
+    pub fn poll_cursor_watch(&mut self, now_ms: u64, moved: bool) -> CursorWatch {
+        if self.is_sleeping() || self.dragging || self.thinking {
+            self.cursor_watch_until_ms = 0;
+            return CursorWatch::Ignore;
+        }
+        if self.cursor_watch_until_ms > 0 {
+            if now_ms < self.cursor_watch_until_ms {
+                return CursorWatch::Follow;
+            }
+            // Burst finished: take a relaxed break before paying attention to the cursor again.
+            self.cursor_watch_until_ms = 0;
+            let rest = 9_000 + (self.next_rand() as u64 % 11_000);
+            self.cursor_cooldown_until_ms = now_ms.saturating_add(rest);
+            return CursorWatch::Relax;
+        }
+        if moved && now_ms >= self.cursor_cooldown_until_ms {
+            if self.next_rand() % 100 < 35 {
+                self.start_cursor_watch(now_ms);
+                return CursorWatch::Follow;
+            }
+            // Decided not to care this time — check again after a short pause.
+            let skip = 3_000 + (self.next_rand() as u64 % 4_000);
+            self.cursor_cooldown_until_ms = now_ms.saturating_add(skip);
+        }
+        CursorWatch::Ignore
+    }
+
+    /// Generates a lively, non-repeating random gaze direction across all quadrants so the robot
+    /// naturally looks around its world instead of staring straight ahead constantly.
+    pub fn pick_wander_gaze(&mut self) -> (f32, f32) {
+        for _ in 0..4 {
+            let angle = (self.next_rand() % 360) as f32 * std::f32::consts::PI / 180.0;
+            let mag = 0.32 + (self.next_rand() % 60) as f32 / 100.0;
+            let gx = (angle.cos() * mag).clamp(-0.92, 0.92);
+            let gy = (angle.sin() * mag * 0.78).clamp(-0.72, 0.62);
+            if (gx - self.target_gaze.0).hypot(gy - self.target_gaze.1) > 0.35 {
+                return (gx, gy);
+            }
+        }
+        (0.55, -0.25)
+    }
+
+    /// Picks a natural relaxed gaze after losing interest in the cursor or finishing a reaction:
+    /// mostly wanders to a new direction, occasionally pausing briefly near center.
+    pub fn pick_relax_gaze(&mut self) -> (f32, f32) {
+        if self.next_rand() % 100 < 25 {
+            (0.0, 0.0)
+        } else {
+            self.pick_wander_gaze()
+        }
+    }
+
+    /// Returns `true` when an attention burst is currently active.
+    pub fn is_watching_cursor(&self, now_ms: u64) -> bool {
+        self.cursor_watch_until_ms > now_ms
+    }
+
+    /// Starts a spontaneous random glance with subtle human-like micro-saccades around `(gx, gy)`.
+    /// Runs for a finite burst (~1.1s–2.3s) and then settles cleanly at 0% CPU.
+    pub fn start_wander_gaze(&mut self, gx: f32, gy: f32) {
+        if self.is_sleeping() {
+            return;
+        }
+        let anchor = (gx.clamp(-0.92, 0.92), gy.clamp(-0.72, 0.62));
+        self.wander_anchor = anchor;
+        self.target_gaze = anchor;
+        self.wander_steps = 24 + (self.next_rand() as u8 % 29);
+        self.wander_next_shift = 4 + (self.next_rand() as u8 % 5);
+    }
+
+    /// Sets the target eye gaze directly (clamped to `[-1.0, 1.0]`).
+    /// Cancels any idle micro-saccades so direct tracking (cursor, games, alerts) stays rock-steady.
     pub fn look_at(&mut self, gx: f32, gy: f32) {
         if self.is_sleeping() {
             return;
         }
+        self.wander_steps = 0;
         self.target_gaze = (gx.clamp(-1.0, 1.0), gy.clamp(-1.0, 1.0));
     }
 
@@ -1617,7 +1746,31 @@ impl Companion {
                 moving = true;
             }
         }
-        let gaze_alpha = if self.late_night && self.mood == Mood::Drowsy { 0.20 } else { 0.42 };
+        if self.wander_steps > 0 {
+            if self.is_sleeping() || self.dragging || self.thinking {
+                self.wander_steps = 0;
+            } else {
+                self.wander_steps -= 1;
+                if self.wander_steps > 0 {
+                    if self.wander_next_shift <= 1 {
+                        let ox = (self.next_rand() % 29) as f32 / 100.0 - 0.14;
+                        let oy = (self.next_rand() % 23) as f32 / 100.0 - 0.11;
+                        self.target_gaze = ((self.wander_anchor.0 + ox).clamp(-0.95, 0.95), (self.wander_anchor.1 + oy).clamp(-0.78, 0.68));
+                        self.wander_next_shift = 3 + (self.next_rand() as u8 % 7);
+                    } else {
+                        self.wander_next_shift -= 1;
+                    }
+                    moving = true;
+                }
+            }
+        }
+        let gaze_alpha = if self.late_night && self.mood == Mood::Drowsy {
+            0.20
+        } else if self.wander_steps > 0 {
+            0.60
+        } else {
+            0.42
+        };
         let next = step_gaze(self.gaze, self.target_gaze, gaze_alpha);
         if next != self.gaze {
             self.gaze = next;
@@ -1999,6 +2152,48 @@ mod tests {
         assert_eq!(notification_gaze(500.0, 740.0, false), (1.0, 0.16));
         assert_eq!(notification_gaze(500.0, 501.0, true), (0.0, -0.22));
 
+        // 2D notification gaze tracks vertical and diagonal directions accurately for floating companions.
+        let down = notification_gaze_2d(1600.0, 100.0, 1600.0, 900.0);
+        assert!(down.0.abs() < 0.05 && down.1 > 0.85, "down = {down:?}");
+        let up = notification_gaze_2d(1600.0, 900.0, 1600.0, 100.0);
+        assert!(up.0.abs() < 0.05 && up.1 < -0.85, "up = {up:?}");
+        let diag = notification_gaze_2d(100.0, 900.0, 1600.0, 100.0);
+        assert!(diag.0 > 0.7 && diag.1 < -0.35, "diag = {diag:?}");
+        assert_eq!(notification_gaze_2d(500.0, 500.0, 501.0, 501.0), (0.0, -0.22));
+
+        // Intermittent cursor watch: short burst then relaxes and rests instead of staring forever.
+        let mut w = Companion::default();
+        w.start_cursor_watch(1_000);
+        assert!(w.is_watching_cursor(1_000));
+        assert_eq!(w.poll_cursor_watch(1_500, true), CursorWatch::Follow);
+        let until = w.cursor_watch_until_ms;
+        assert_eq!(w.poll_cursor_watch(until + 1, false), CursorWatch::Relax);
+        assert!(!w.is_watching_cursor(until + 1));
+        assert_eq!(w.poll_cursor_watch(until + 500, true), CursorWatch::Ignore);
+
+        // Random wander glances perform small finite micro-saccades around the anchor, then settle;
+        // direct `look_at` (cursor/games/alerts) cancels micro-saccades immediately.
+        let mut s = Companion::default();
+        s.start_wander_gaze(0.5, -0.2);
+        let mut saw_shift = false;
+        for _ in 0..80 {
+            let more = s.advance_frame();
+            let d = (s.target_gaze.0 - 0.5).hypot(s.target_gaze.1 - -0.2);
+            assert!(d < 0.22, "micro-saccade stayed tight around anchor: d={d}");
+            if d > 0.01 {
+                saw_shift = true;
+            }
+            if !more {
+                break;
+            }
+        }
+        assert!(saw_shift, "expected subtle micro-saccade shifts during random glance");
+        assert_eq!(s.wander_steps, 0, "micro-saccades must terminate cleanly");
+        s.start_wander_gaze(-0.4, 0.1);
+        s.look_at(0.8, 0.3);
+        assert_eq!(s.wander_steps, 0);
+        assert_eq!(s.target_gaze, (0.8, 0.3));
+
         // Disabled stickers never trigger a notification glance.
         let mut quiet = Companion::default();
         assert!(quiet.on_notification(1_000, (-1.0, -0.16), false).is_none());
@@ -2254,5 +2449,16 @@ mod tests {
         let low_panel = rect(400.0, 574.0, 436.0, 496.0);
         let pill_above = pill_for_panel(1920.0, 1080.0, 58.0, 40.0, low_panel, 10.0);
         assert_eq!(pill_above.bottom(), low_panel.y - 12.0);
+
+        // Undock / dock thresholds carry hysteresis and cross-screen support.
+        assert!(!should_undock_from_bar(48.0, 54.0, true));
+        assert!(!should_undock_from_bar(72.0, 54.0, true));
+        assert!(should_undock_from_bar(77.0, 54.0, true));
+        assert!(should_undock_from_bar(20.0, 54.0, false));
+        assert!(should_dock_on_bar(40.0, 54.0, 500.0, Some((400.0, 900.0)), false));
+        assert!(should_dock_on_bar(40.0, 54.0, 370.0, Some((400.0, 900.0)), false));
+        assert!(!should_dock_on_bar(40.0, 54.0, 120.0, Some((400.0, 900.0)), false));
+        assert!(should_dock_on_bar(40.0, 54.0, 120.0, Some((400.0, 900.0)), true));
+        assert!(!should_dock_on_bar(80.0, 54.0, 500.0, Some((400.0, 900.0)), true));
     }
 }

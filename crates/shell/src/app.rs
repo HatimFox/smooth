@@ -146,6 +146,8 @@ pub enum Tick {
     Answer,
     /// Companion eyes / stickers animation tick (~22fps while active, 0% when idle).
     CompanionAnim,
+    /// Lightweight global cursor tracking tick (~13Hz while awake and `follow_mouse` is enabled; 0% when idle/asleep/gaming).
+    CompanionGaze,
     /// Companion autonomous blink / glance / micro-reaction pulse.
     CompanionPulse,
     /// Return companion mood/sticker to baseline after a reaction.
@@ -444,10 +446,18 @@ pub struct App {
     started: Instant,
     /// Last pointer sample while dragging the companion island.
     companion_drag: Option<(f32, f32, Instant)>,
+    /// Last global cursor position sampled by `Tick::CompanionGaze` (prevents redundant wakeups/redraws when idle).
+    last_gaze_cursor: (i32, i32),
+    last_sound_ms: u64,
+    robot_voice: smooth_core::robot_sound::RobotVoice,
     /// Whether the Phone Link / Bluetooth phone watcher has been started.
     phone_watched: bool,
     /// Focus-handoff guard while a full-screen game finishes minimizing for Start.
     game_wake: smooth_core::game::GameWake,
+    /// Per-monitor click-through software dimming overlays (Twinkle Tray fallback for monitors without safe DDC/CI).
+    dimmers: os::dimmer::Dimmers,
+    /// Cached monitor bounds for instant zero-syscall dimmer updates while dragging a slider.
+    all_monitors: Vec<util::Monitor>,
     quit: bool,
 }
 
@@ -618,8 +628,15 @@ impl App {
             pins_were: vec![],
             started: Instant::now(),
             companion_drag: None,
+            last_gaze_cursor: (i32::MIN, i32::MIN),
+            last_sound_ms: 0,
+            robot_voice: smooth_core::robot_sound::RobotVoice::new(
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0xC020_5A1D, |d| d.subsec_nanos() ^ (d.as_secs() as u32) ^ 0xC020_5A1D),
+            ),
             phone_watched: false,
             game_wake: Default::default(),
+            dimmers: os::dimmer::Dimmers::new(),
+            all_monitors: util::monitors(),
             quit: false,
         };
         a.tidy();
@@ -952,6 +969,15 @@ impl App {
                 }
             }
         }
+        let tracks_mouse =
+            self.visible && !self.game && !self.snake_has_gaze() && self.st.cfg.bar.zone(Island::Companion).is_some() && self.st.cfg.companion.follow_mouse && !self.st.companion.is_sleeping();
+        if !tracks_mouse {
+            self.cancel(Tick::CompanionGaze);
+        } else if !self.waiting(Tick::CompanionGaze) {
+            let now_ms = self.started.elapsed().as_millis() as u64;
+            let delay = if self.st.companion.is_watching_cursor(now_ms) { 75 } else { 600 };
+            self.after(Tick::CompanionGaze, delay);
+        }
     }
 
     fn tick(&mut self, t: Tick) {
@@ -1243,6 +1269,7 @@ impl App {
                 self.dirty |= topic::APPS;
             }
             Tick::CompanionAnim => self.companion_anim(),
+            Tick::CompanionGaze => self.companion_gaze_poll(),
             Tick::CompanionPulse => self.companion_pulse(),
             Tick::CompanionReset => self.companion_reset(),
             Tick::CompanionHold => self.companion_hold(),
@@ -1502,7 +1529,7 @@ impl App {
     /// See what the window in front is typed into with, if anybody can see the answer.
     pub fn look_at_keyboard(&mut self) {
         let on = self.st.cfg.status.keyboard != Shows::Never && self.st.cfg.status.names_keyboard(&keyboard::ids());
-        let seen = on && self.visible && !self.game;
+        let seen = on && self.visible && (!self.game || self.st.cfg.status.keyboard_pill);
         let two_ways = self.st.keyboard.layouts.iter().any(|l| smooth_core::keyboard::writes_two_ways(l.id));
         keys::LANGUAGE.store(seen as u8 + (seen && two_ways) as u8, Relaxed);
         if !on {
@@ -1538,6 +1565,10 @@ impl App {
             let name = now.layout().map_or(String::new(), |l| l.name.clone());
             self.st.hush();
             self.st.keyboard_until = Some(Instant::now() + Duration::from_millis(1500));
+            self.dirty |= topic::PILL;
+            if self.game {
+                self.leave_to_game();
+            }
             crate::uia::announce(self, &name);
         }
         if self.st.keyboard.refused {
@@ -1646,12 +1677,32 @@ impl App {
             None => st.cover = None,
         }
         // Whoever points at the pill sees the song, and it is not to jump under the pointer.
-        if let Some(d) = st.song_news(t.as_ref()).filter(|_| st.keys.is_none()) {
+        let fullscreen = self.game || !self.covered.is_empty();
+        let full_song = fullscreen
+            .then(|| {
+                let was = st.track.as_ref()?;
+                let is = t.as_ref().filter(|x| st.heard(x))?;
+                let music = smooth_core::companion::is_music_track(&is.app, &is.title, &is.artist, is.duration, is.can_next || is.can_prev)
+                    || smooth_core::companion::is_music_track(&was.app, &was.title, &was.artist, was.duration, was.can_next || was.can_prev);
+                if !music {
+                    return None;
+                }
+                if (&was.title, &was.artist, &was.app) != (&is.title, &is.artist, &is.app) {
+                    is.playing.then_some(Duration::from_millis(2500))
+                } else {
+                    (was.playing != is.playing).then_some(Duration::from_millis(1500))
+                }
+            })
+            .flatten();
+        let woke_song = if let Some(d) = st.song_news(t.as_ref()).or(full_song).filter(|_| st.keys.is_none()) {
             st.song_until = Some(Instant::now() + d);
             for s in &self.screens {
                 s.land(Island::Pill, self.motion);
             }
-        }
+            true
+        } else {
+            false
+        };
         st.silent = t.as_ref().filter(|t| !t.playing).map(|_| st.silent.unwrap_or_else(Instant::now));
         st.track = t;
         let is_music = self.st.track.as_ref().is_some_and(Self::is_companion_music);
@@ -1659,6 +1710,12 @@ impl App {
             self.companion_music_change(is_music);
         }
         self.dirty |= topic::MEDIA;
+        if woke_song {
+            self.dirty |= topic::PILL;
+            if self.game {
+                self.leave_to_game();
+            }
+        }
         self.lyrics();
         if self.st.track.is_none() && self.panel() == Some(&What::Player) {
             self.close(false);
@@ -1744,9 +1801,17 @@ impl App {
                     self.dirty |= topic::NET;
                 }
             }
-            Msg::Screens(v) => {
+            Msg::Screens(mut v) => {
                 if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+                    self.all_monitors = util::monitors();
+                    for s in &mut v {
+                        if s.software {
+                            let key = st.displays.iter().find(|d| d.monitor == s.monitor).map_or(s.name.as_str(), |d| d.key.as_str());
+                            s.level = st.cfg.quick.software_level(key);
+                        }
+                    }
                     st.screens = v;
+                    self.sync_dimmers();
                     self.dirty |= topic::SOUND;
                 }
             }
@@ -2135,6 +2200,7 @@ impl App {
                     self.after(Tick::Save, 500);
                 }
                 let reset_ms = self.st.companion.finish_thinking(ok, self.st.cfg.companion.stickers);
+                self.companion_play_sound(if ok { smooth_core::robot_sound::RobotCue::Happy } else { smooth_core::robot_sound::RobotCue::GameNervous }, false);
                 self.reveal = true;
                 self.dirty |= topic::COMPANION | topic::VIEW;
                 self.after(Tick::CompanionAnim, 45);
@@ -2257,6 +2323,8 @@ impl App {
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
         self.st.bars = self.screens.iter().map(|s| s.m.id).collect();
+        self.all_monitors = util::monitors();
+        self.sync_dimmers();
         // The one that told may be gone.
         self.st.told_on = None;
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
@@ -2265,6 +2333,7 @@ impl App {
         }
         self.restyle();
         // Both take a while to answer, and the panel that shows them should open complete.
+        let _ = self.to.light.send(power::Cmd::External(self.st.cfg.quick.external_brightness));
         let _ = self.to.light.send(power::Cmd::Refresh);
         let _ = self.to.power.send(power::Pick::Refresh);
         Ok(())
@@ -2450,7 +2519,8 @@ impl App {
         keys::COMPANION.store(on && companion, Relaxed);
         let companion_hud = !self.run.trial && companion;
         keys::COMPANION_HUD.store(companion_hud, Relaxed);
-        if win_only || alt_tab || media || companion_hud || on && (g.win_key || clips || locks) {
+        let lang_keys = !self.run.trial && self.st.cfg.status.keyboard_pill && self.st.cfg.status.keyboard != Shows::Never;
+        if win_only || alt_tab || media || companion_hud || lang_keys || on && (g.win_key || clips || locks) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2736,6 +2806,7 @@ impl App {
         if changed {
             self.game = game;
             if game {
+                smooth_platform::sound::stop();
                 self.companion_snake_pause();
                 self.close(false);
                 self.take_keys();
@@ -2760,6 +2831,9 @@ impl App {
             }
         }
         let moved = std::mem::replace(&mut self.covered, covered) != self.covered;
+        if moved && !self.covered.is_empty() {
+            smooth_platform::sound::stop();
+        }
         if self.game || changed || moved {
             self.leave_to_game();
         }
@@ -2795,7 +2869,8 @@ impl App {
             // Nor does the pill, while it is pointed at.
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
             let floating_chat = self.st.cfg.companion.floating && self.shown.panel.as_ref().is_some_and(|p| p.monitor == id && p.what == What::Companion);
-            let floating_comp = self.st.cfg.companion.floating && self.st.cfg.bar.zone(Island::Companion).is_some() && (self.st.main == 0 || id == self.st.main);
+            let comp_id = self.shown.comp_screen.unwrap_or_else(|| self.st.companion_screen());
+            let floating_comp = self.st.cfg.companion.floating && self.st.cfg.bar.zone(Island::Companion).is_some() && id == comp_id;
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id),
@@ -2815,9 +2890,12 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        if self.dimmers.any_shown() {
+            self.dimmers.raise_all();
+        }
     }
-    /// Has the pill something to say that is worth coming out for? Over a video only the volume and the brightness are,
-    /// unless notifications are wanted there too.
+    /// Has the pill something to say that is worth coming out for? Over a video or fullscreen game, volume,
+    /// brightness, keyboard language switches, and music changes still appear; notifications appear only when enabled there too.
     fn news(&self, monitor: isize, full: bool) -> bool {
         let (st, now) = (&self.st, Instant::now());
         let secs = Duration::from_secs(st.cfg.alerts.seconds as u64);
@@ -2825,11 +2903,11 @@ impl App {
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now) || st.hint.as_ref().is_some_and(|h| h.until > now);
         let song = st.music().is_some() && st.song_until.is_some_and(|t| t > now);
-        let typing = st.keyboard_until.is_some_and(|t| t > now);
+        let typing = st.keyboard_until.is_some_and(|t| t > now) && st.keyboard.layout().is_some();
         let level = [st.volume_until, st.light.map(|l| l.1)].into_iter().flatten().any(|t| t > now);
         let toast = st.cfg.alerts.card == Corner::Off && st.toast.as_ref().is_some_and(|t| t.until > now);
         let told = st.tells(monitor) && (code || toast);
-        level || (!full || st.cfg.alerts.over_full) && told || !full && (shot || song || typing)
+        level || typing || song || (!full || st.cfg.alerts.over_full) && told || !full && shot
     }
     /// Where the pointer is on the desktop, or where a finger was a moment ago. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -3234,12 +3312,15 @@ impl App {
     }
     /// On the screen of a game nothing of ours takes clicks, unless it was called there. The bar on another screen
     /// still does: a click that went through it would hit whatever is behind, and take the game's screen for nothing.
-    /// Whether the pill is actively displaying a volume or brightness OSD overlay.
+    /// Whether the pill is actively displaying a volume, brightness, keyboard language, or music OSD overlay.
     fn osd_active(&self) -> bool {
         let now = Instant::now();
-        self.st.volume_until.is_some_and(|t| t > now) || self.st.light.is_some_and(|l| l.1 > now)
+        self.st.volume_until.is_some_and(|t| t > now)
+            || self.st.light.is_some_and(|l| l.1 > now)
+            || (self.st.keyboard_until.is_some_and(|t| t > now) && self.st.keyboard.layout().is_some())
+            || (self.st.music().is_some() && self.st.song_until.is_some_and(|t| t > now))
     }
-    /// Hide the whole window on every screen a game has taken, unless a panel or volume/brightness OSD is shown.
+    /// Hide the whole window on every screen a game has taken, unless a panel or temporary OSD is shown.
     pub fn leave_to_game(&self) {
         let osd = self.osd_active();
         for s in &self.screens {
@@ -3876,6 +3957,9 @@ impl App {
         } else if was.pill.changes != now.pill.changes {
             self.take_keys();
         }
+        if was.alerts.do_not_disturb != now.alerts.do_not_disturb && now.alerts.do_not_disturb {
+            smooth_platform::sound::stop();
+        }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
         }
@@ -3923,7 +4007,7 @@ impl App {
             self.to.badges = now.bar.badges.then(|| badges::start(self.link.post(Msg::Numbers)));
             self.st.numbers.clear();
         }
-        if was.status.keyboard != now.status.keyboard {
+        if was.status.keyboard != now.status.keyboard || was.status.keyboard_pill != now.status.keyboard_pill {
             self.look_at_keyboard();
         }
         if (was.search.folders, was.search.apps_as) != (now.search.folders, now.search.apps_as) {
@@ -3963,6 +4047,9 @@ impl App {
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.growth != now.bar.growth || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
         }
+        if was.quick.external_brightness != now.quick.external_brightness {
+            let _ = self.to.light.send(power::Cmd::External(now.quick.external_brightness));
+        }
         if now.bar.zone(Island::Wallpaper).is_some() && was.bar.zone(Island::Wallpaper).is_none() {
             self.wallpaper();
         }
@@ -3980,9 +4067,21 @@ impl App {
             self.unsaved.chat = true;
             self.after(Tick::Save, 200);
         }
-        if was.companion.floating != now.companion.floating || was.companion.click_through != now.companion.click_through {
+        if was.companion.floating != now.companion.floating || was.companion.click_through != now.companion.click_through || was.companion.screen != now.companion.screen {
             if was.companion.click_through && !now.companion.click_through {
                 self.set_hud_type_mode(false);
+            }
+            if was.companion.floating && !now.companion.floating {
+                self.shown.float_pos = None;
+                self.shown.panel_pos = None;
+                self.shown.comp_screen = None;
+            }
+            if let Some(p) = self.shown.panel.as_mut().filter(|p| p.what == What::Companion) {
+                let comp = self.st.companion_screen();
+                if p.monitor != comp {
+                    p.monitor = comp;
+                    self.shown.panel_pos = None;
+                }
             }
             self.look_around();
         }
@@ -4378,7 +4477,7 @@ impl App {
         }
         self.st.pending_app_choices = reply.choices.clone();
 
-        let at = crate::acts::At { monitor: self.st.main, slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
+        let at = crate::acts::At { monitor: self.st.companion_screen(), slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
         let did_action = !reply.actions.is_empty();
         let did_focus = reply.actions.iter().any(|a| matches!(a, AgentAction::FocusTimer(_)));
         let mut cleared = false;
@@ -4446,6 +4545,8 @@ impl App {
                     for s in &mut self.st.screens {
                         s.level = v;
                     }
+                    self.sync_dimmers();
+                    self.persist_software_levels();
                     let _ = self.to.light.send(power::Cmd::SetAll(v));
                     self.dirty |= topic::SOUND | topic::POWER;
                 }
@@ -4461,6 +4562,14 @@ impl App {
                 AgentAction::OpenUrl(url) => open_url = Some(url),
                 AgentAction::CompanionStyle(style) => self.set(move |c| c.companion.style = style),
                 AgentAction::CompanionStickers(on) => self.set(move |c| c.companion.stickers = on),
+                AgentAction::CompanionSounds(on) => {
+                    self.set(move |c| c.companion.sounds = on);
+                    if !on {
+                        smooth_platform::sound::stop();
+                    } else {
+                        self.companion_play_sound(smooth_core::robot_sound::RobotCue::Hello, true);
+                    }
+                }
                 AgentAction::CompanionFollowMouse(on) => self.set(move |c| c.companion.follow_mouse = on),
                 AgentAction::CompanionFloating(on) => self.set(move |c| {
                     c.companion.floating = on;
@@ -4509,6 +4618,7 @@ impl App {
             self.companion_action(smooth_core::companion::ActionKind::AgentTask);
         } else {
             let reset_ms = self.st.companion.finish_thinking(true, self.st.cfg.companion.stickers);
+            self.companion_play_sound(smooth_core::robot_sound::RobotCue::Happy, false);
             self.companion_ensure_pulse();
             self.after(Tick::CompanionAnim, 45);
             self.later(Tick::CompanionReset, reset_ms);
@@ -4574,7 +4684,7 @@ impl App {
             if !self.st.cfg.companion.floating {
                 self.set(|c| c.companion.floating = true);
             }
-            self.open(What::Companion, Some(self.st.main), None);
+            self.open(What::Companion, Some(self.st.companion_screen()), None);
         }
         self.companion_quick_inner(kind, false);
     }
@@ -4597,7 +4707,7 @@ impl App {
         if self.st.cfg.bar.zone(Island::Companion).is_none() {
             return;
         }
-        let Some(ctx) = self.screens.iter().find(|s| s.m.id == self.st.main).or_else(|| self.screens.first()).map(|s| s.ctx) else { return };
+        let Some(ctx) = self.screens.iter().find(|s| s.m.id == self.st.companion_screen()).or_else(|| self.screens.first()).map(|s| s.ctx) else { return };
         const STEP: f32 = 32.0;
         if self.panel() == Some(&What::Companion) {
             if let Some((px, py)) = self.st.cfg.companion.panel_x.zip(self.st.cfg.companion.panel_y) {
@@ -4721,6 +4831,19 @@ impl App {
     }
 
     fn companion_apply_xo_turn(&mut self, turn: smooth_core::xo::XoTurn) {
+        use smooth_core::robot_sound::RobotCue;
+        use smooth_core::xo::XoReaction;
+        let cue = match turn.reaction {
+            XoReaction::PlayerWin => Some(RobotCue::GameLose),
+            XoReaction::BotWin => Some(RobotCue::GameWin),
+            XoReaction::Nervous | XoReaction::Surprised => Some(RobotCue::GameNervous),
+            XoReaction::Smug => Some(RobotCue::GameCapture),
+            XoReaction::Thinking => None,
+            XoReaction::Calm | XoReaction::Impressed | XoReaction::LockedIn | XoReaction::Draw => Some(RobotCue::GameMove),
+        };
+        if let Some(c) = cue {
+            self.companion_game_sound(c);
+        }
         if self.st.cfg.companion.reactions {
             let reset_ms = self.st.companion.on_xo_reaction(turn.reaction, turn.gaze, self.st.cfg.companion.stickers);
             self.companion_ensure_pulse();
@@ -4828,7 +4951,7 @@ impl App {
         self.set_field(None);
         self.set_hud_type_mode(false);
         if self.panel() != Some(&What::Companion) {
-            self.open(What::Companion, Some(self.st.main), None);
+            self.open(What::Companion, Some(self.st.companion_screen()), None);
         }
         if self.st.cfg.companion.reactions {
             let reset_ms = self.st.companion.on_xo_reaction(smooth_core::xo::XoReaction::Impressed, (0.0, 0.16), self.st.cfg.companion.stickers);
@@ -4847,7 +4970,7 @@ impl App {
         self.set_field(None);
         self.set_hud_type_mode(false);
         if self.panel() != Some(&What::Companion) {
-            self.open(What::Companion, Some(self.st.main), None);
+            self.open(What::Companion, Some(self.st.companion_screen()), None);
         }
         if self.st.cfg.companion.reactions {
             let react = if self.st.xo.attitude == smooth_core::xo::RobotAttitude::FiredUp { smooth_core::xo::XoReaction::LockedIn } else { smooth_core::xo::XoReaction::Impressed };
@@ -4937,7 +5060,7 @@ impl App {
         self.set_field(None);
         self.set_hud_type_mode(false);
         if self.panel() != Some(&What::Companion) {
-            self.open(What::Companion, Some(self.st.main), None);
+            self.open(What::Companion, Some(self.st.companion_screen()), None);
         }
         self.sync_snake_capture();
         self.dirty |= topic::COMPANION | topic::VIEW;
@@ -5002,6 +5125,21 @@ impl App {
             self.sync_snake_capture();
             return;
         };
+        {
+            use smooth_core::robot_sound::RobotCue;
+            use smooth_core::snake::SnakeEvent;
+            let cue = match step.event {
+                SnakeEvent::PlayerWin => Some(RobotCue::GameLose),
+                SnakeEvent::BotWin => Some(RobotCue::GameWin),
+                SnakeEvent::BotAte => Some(RobotCue::GameCapture),
+                SnakeEvent::PlayerAte | SnakeEvent::BotDanger => Some(RobotCue::GameNervous),
+                SnakeEvent::Draw => Some(RobotCue::GameMove),
+                SnakeEvent::Track => None,
+            };
+            if let Some(c) = cue {
+                self.companion_game_sound(c);
+            }
+        }
         if self.st.cfg.companion.reactions {
             if let Some(reset_ms) = self.st.companion.on_snake_event(step.event, step.gaze, self.st.cfg.companion.stickers) {
                 self.companion_ensure_pulse();
@@ -5024,6 +5162,21 @@ impl App {
     }
 
     fn companion_apply_dama_turn(&mut self, turn: smooth_core::dama::DamaTurn) {
+        {
+            use smooth_core::dama::DamaReaction;
+            use smooth_core::robot_sound::RobotCue;
+            let cue = match turn.reaction {
+                DamaReaction::PlayerWin => Some(RobotCue::GameLose),
+                DamaReaction::BotWin => Some(RobotCue::GameWin),
+                DamaReaction::Nervous => Some(RobotCue::GameNervous),
+                DamaReaction::Smug | DamaReaction::Surprised => Some(RobotCue::GameCapture),
+                DamaReaction::Thinking => None,
+                DamaReaction::Calm | DamaReaction::Impressed | DamaReaction::Draw => Some(RobotCue::GameMove),
+            };
+            if let Some(c) = cue {
+                self.companion_game_sound(c);
+            }
+        }
         if self.st.cfg.companion.reactions {
             let reset_ms = self.st.companion.on_dama_reaction(turn.reaction, turn.gaze, self.st.cfg.companion.stickers);
             self.companion_ensure_pulse();
@@ -5060,7 +5213,7 @@ impl App {
         self.set_field(None);
         self.set_hud_type_mode(false);
         if self.panel() != Some(&What::Companion) {
-            self.open(What::Companion, Some(self.st.main), None);
+            self.open(What::Companion, Some(self.st.companion_screen()), None);
         }
         if self.st.cfg.companion.reactions {
             let reset_ms = self.st.companion.on_dama_reaction(smooth_core::dama::DamaReaction::Impressed, (0.0, 0.20), self.st.cfg.companion.stickers);
@@ -5117,6 +5270,21 @@ impl App {
     }
 
     fn companion_apply_chess_turn(&mut self, turn: smooth_core::chess::ChessTurn) {
+        {
+            use smooth_core::chess::ChessReaction;
+            use smooth_core::robot_sound::RobotCue;
+            let cue = match turn.reaction {
+                ChessReaction::PlayerWin => Some(RobotCue::GameLose),
+                ChessReaction::BotWin => Some(RobotCue::GameWin),
+                ChessReaction::Nervous => Some(RobotCue::GameNervous),
+                ChessReaction::Smug | ChessReaction::Surprised => Some(RobotCue::GameCapture),
+                ChessReaction::Thinking => None,
+                ChessReaction::Calm | ChessReaction::Impressed | ChessReaction::Draw => Some(RobotCue::GameMove),
+            };
+            if let Some(c) = cue {
+                self.companion_game_sound(c);
+            }
+        }
         if self.st.cfg.companion.reactions {
             let reset_ms = self.st.companion.on_chess_reaction(turn.reaction, turn.gaze, self.st.cfg.companion.stickers);
             self.companion_ensure_pulse();
@@ -5155,7 +5323,7 @@ impl App {
         self.set_field(None);
         self.set_hud_type_mode(false);
         if self.panel() != Some(&What::Companion) {
-            self.open(What::Companion, Some(self.st.main), None);
+            self.open(What::Companion, Some(self.st.companion_screen()), None);
         }
         if let Some(turn) = self.st.chess.resume_bot_turn(ar) {
             self.companion_apply_chess_turn(turn);
@@ -5216,6 +5384,21 @@ impl App {
     }
 
     fn companion_apply_parchis_turn(&mut self, turn: smooth_core::parchis::ParchisTurn) {
+        {
+            use smooth_core::parchis::ParchisReaction;
+            use smooth_core::robot_sound::RobotCue;
+            let cue = match turn.reaction {
+                ParchisReaction::PlayerWin => Some(RobotCue::GameLose),
+                ParchisReaction::BotWin => Some(RobotCue::GameWin),
+                ParchisReaction::Nervous => Some(RobotCue::GameNervous),
+                ParchisReaction::Smug | ParchisReaction::Excited => Some(RobotCue::GameCapture),
+                ParchisReaction::Thinking => None,
+                ParchisReaction::Calm | ParchisReaction::Surprised => Some(RobotCue::GameMove),
+            };
+            if let Some(c) = cue {
+                self.companion_game_sound(c);
+            }
+        }
         if self.st.cfg.companion.reactions {
             let reset_ms = self.st.companion.on_parchis_reaction(turn.reaction, turn.gaze, self.st.cfg.companion.stickers);
             self.companion_ensure_pulse();
@@ -5256,7 +5439,7 @@ impl App {
         self.set_field(None);
         self.set_hud_type_mode(false);
         if self.panel() != Some(&What::Companion) {
-            self.open(What::Companion, Some(self.st.main), None);
+            self.open(What::Companion, Some(self.st.companion_screen()), None);
         }
         if let Some(turn) = self.st.parchis.resume_bot_turn(ar) {
             self.companion_apply_parchis_turn(turn);
@@ -5274,6 +5457,7 @@ impl App {
     pub fn companion_parchis_roll(&mut self) {
         let ar = self.xo_prefers_arabic();
         if let Some(turn) = self.st.parchis.player_roll(ar) {
+            self.companion_game_sound(smooth_core::robot_sound::RobotCue::GameDice);
             self.companion_apply_parchis_turn(turn);
         }
     }
@@ -5291,8 +5475,12 @@ impl App {
             self.st.companion.thinking = false;
             return;
         }
+        let rolling = self.st.parchis.phase == smooth_core::parchis::TurnPhase::NeedRoll;
         let ar = self.xo_prefers_arabic();
         if let Some(turn) = self.st.parchis.step_bot(ar) {
+            if rolling {
+                self.companion_game_sound(smooth_core::robot_sound::RobotCue::GameDice);
+            }
             self.companion_apply_parchis_turn(turn);
         }
     }
@@ -5328,12 +5516,58 @@ impl App {
         }
     }
 
+    /// Plays an organic, non-repetitive robot reaction sound during mini-games so routine clicks,
+    /// rolls, and moves mostly stay quiet instead of sounding like fixed game sound effects.
+    fn companion_game_sound(&mut self, cue: smooth_core::robot_sound::RobotCue) {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        if let Some(chosen) = self.robot_voice.pick_game_cue(cue, now_ms, self.last_sound_ms) {
+            self.companion_play_sound(chosen, false);
+        }
+    }
+
+    /// Plays a gentle, varied procedural synth vocalization for the Companion robot (docked, floating, chat, or games).
+    /// Honors Mute, Do Not Disturb, screen sharing, fullscreen games/media, sleep, Focus mode (except FocusDone), and cooldowns.
+    pub fn companion_play_sound(&mut self, cue: smooth_core::robot_sound::RobotCue, force: bool) {
+        use smooth_core::robot_sound::{should_play, RobotCue, SoundGate};
+        if !self.st.cfg.companion.sounds || self.st.cfg.companion.sound_volume == 0 {
+            return;
+        }
+        if !force {
+            let gate = SoundGate {
+                enabled: self.st.cfg.companion.sounds,
+                volume: self.st.cfg.companion.sound_volume,
+                dnd: self.st.cfg.alerts.do_not_disturb,
+                shared: self.shared(),
+                fullscreen: self.game || !self.covered.is_empty(),
+                asleep: self.st.companion.is_sleeping(),
+                focus_active: self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none()),
+            };
+            if !should_play(cue, gate) {
+                return;
+            }
+            let now_ms = self.started.elapsed().as_millis() as u64;
+            let important = matches!(cue, RobotCue::GameWin | RobotCue::GameLose | RobotCue::FocusDone | RobotCue::Wake);
+            if !important && now_ms.saturating_sub(self.last_sound_ms) < 180 {
+                return;
+            }
+            self.last_sound_ms = now_ms;
+        }
+        let wav = self.robot_voice.speak(cue, self.st.cfg.companion.sound_volume.clamp(10, 100));
+        smooth_platform::sound::play_wav(wav);
+    }
+
     pub fn companion_pet(&mut self) {
         if self.st.cfg.bar.zone(Island::Companion).is_none() {
             return;
         }
         let now_ms = self.started.elapsed().as_millis() as u64;
         let reset_ms = self.st.companion.on_poke(now_ms, self.st.cfg.companion.stickers);
+        let cue = match self.st.companion.mood {
+            smooth_core::companion::Mood::Angry => smooth_core::robot_sound::RobotCue::Grumpy,
+            smooth_core::companion::Mood::Giggle => smooth_core::robot_sound::RobotCue::Giggle,
+            _ => smooth_core::robot_sound::RobotCue::Hello,
+        };
+        self.companion_play_sound(cue, false);
         self.companion_ensure_pulse();
         self.dirty |= topic::COMPANION;
         self.after(Tick::CompanionAnim, 45);
@@ -5341,6 +5575,7 @@ impl App {
     }
 
     pub fn companion_focus_start(&mut self) {
+        smooth_platform::sound::stop();
         if self.st.cfg.bar.zone(Island::Companion).is_none() || !self.st.cfg.companion.reactions || !self.visible || self.game {
             return;
         }
@@ -5356,6 +5591,7 @@ impl App {
             return;
         }
         let reset_ms = self.st.companion.on_timer_done(focus, self.st.cfg.companion.stickers);
+        self.companion_play_sound(smooth_core::robot_sound::RobotCue::FocusDone, false);
         self.companion_ensure_pulse();
         self.dirty |= topic::COMPANION;
         self.after(Tick::CompanionAnim, 45);
@@ -5391,11 +5627,20 @@ impl App {
             .unwrap_or((0.0, gy));
         let now_ms = self.started.elapsed().as_millis() as u64;
         if let Some(reset_ms) = self.st.companion.on_action(kind, now_ms, gaze, self.st.cfg.companion.stickers) {
+            let cue = match self.st.companion.mood {
+                smooth_core::companion::Mood::Happy | smooth_core::companion::Mood::Celebrate | smooth_core::companion::Mood::Wink => smooth_core::robot_sound::RobotCue::Happy,
+                smooth_core::companion::Mood::Curious => smooth_core::robot_sound::RobotCue::Curious,
+                smooth_core::companion::Mood::Surprised => smooth_core::robot_sound::RobotCue::Surprised,
+                smooth_core::companion::Mood::Giggle => smooth_core::robot_sound::RobotCue::Giggle,
+                _ => smooth_core::robot_sound::RobotCue::Ack,
+            };
+            self.companion_play_sound(cue, false);
             self.companion_ensure_pulse();
             self.dirty |= topic::COMPANION;
             self.after(Tick::CompanionAnim, 45);
             self.later(Tick::CompanionReset, reset_ms);
         } else if matches!(kind, smooth_core::companion::ActionKind::AgentTask) {
+            self.companion_play_sound(smooth_core::robot_sound::RobotCue::Ack, false);
             self.companion_ensure_pulse();
             self.dirty |= topic::COMPANION;
             self.after(Tick::CompanionAnim, 45);
@@ -5406,9 +5651,15 @@ impl App {
         self.companion_drag = Some((x, y, Instant::now()));
         self.cancel(Tick::CompanionReset);
         self.st.companion.on_drag_start();
+        self.companion_play_sound(smooth_core::robot_sound::RobotCue::Lift, false);
         self.companion_ensure_pulse();
         self.dirty |= topic::COMPANION;
         self.after(Tick::CompanionAnim, 45);
+    }
+
+    /// Re-anchors the drag sample when the robot crosses from one monitor to another so it doesn't falsely trigger dizzy/shake.
+    pub fn companion_drag_reanchor(&mut self, x: f32, y: f32) {
+        self.companion_drag = Some((x, y, Instant::now()));
     }
 
     pub fn companion_drag_move(&mut self, x: f32, y: f32) {
@@ -5431,6 +5682,11 @@ impl App {
     pub fn companion_drag_end(&mut self) {
         self.companion_drag = None;
         let reset_ms = self.st.companion.on_drag_end(self.st.cfg.companion.stickers);
+        if self.st.companion.mood == smooth_core::companion::Mood::Dizzy {
+            self.companion_play_sound(smooth_core::robot_sound::RobotCue::Dizzy, false);
+        } else {
+            self.companion_play_sound(smooth_core::robot_sound::RobotCue::Ack, false);
+        }
         self.dirty |= topic::COMPANION;
         self.after(Tick::CompanionAnim, 45);
         self.later(Tick::CompanionReset, reset_ms);
@@ -5442,6 +5698,7 @@ impl App {
         }
         let Some(w) = self.st.weather.clone() else { return };
         let reset_ms = self.st.companion.start_weather(&w, self.st.cfg.companion.stickers);
+        self.companion_play_sound(smooth_core::robot_sound::RobotCue::Weather, false);
         self.dirty |= topic::COMPANION;
         self.after(Tick::CompanionAnim, 45);
         self.later(Tick::CompanionReset, reset_ms);
@@ -5453,6 +5710,7 @@ impl App {
         }
         let now_ms = self.started.elapsed().as_millis() as u64;
         if let Some(reset_ms) = self.st.companion.on_music_change(now_ms, started, self.st.cfg.companion.stickers) {
+            self.companion_play_sound(smooth_core::robot_sound::RobotCue::Dance, false);
             self.dirty |= topic::COMPANION;
             self.after(Tick::CompanionAnim, 45);
             self.later(Tick::CompanionReset, reset_ms);
@@ -5467,20 +5725,34 @@ impl App {
             return;
         }
         let reset_ms = self.st.companion.start_dance(full, self.st.cfg.companion.stickers);
+        self.companion_play_sound(smooth_core::robot_sound::RobotCue::Dance, false);
         self.dirty |= topic::COMPANION;
         self.after(Tick::CompanionAnim, 45);
         self.later(Tick::CompanionReset, reset_ms);
     }
 
     fn companion_pill_gaze(&self) -> (f32, f32) {
-        let pill_above = self.st.cfg.bar.edge == Edge::Bottom;
-        if let Some((comp_cx, pill_cx)) = self.screens.iter().find_map(|s| {
-            let comp = s.bar.iter().find(|b| b.0 == Island::Companion)?.1.rect.cx();
-            let pill = s.bar.iter().find(|b| b.0 == Island::Pill)?.1.rect.cx();
-            Some((comp, pill))
-        }) {
-            return smooth_core::companion::notification_gaze(comp_cx, pill_cx, pill_above);
+        let comp = self.screens.iter().find_map(|s| s.bar.iter().find(|b| b.0 == Island::Companion).map(|b| (s, b.1.rect)));
+        if let Some((cs, cr)) = comp {
+            // When notifications show as a corner card, look directly toward the card's actual 2D position
+            // (including up/down and diagonal directions when the robot is floating anywhere on screen).
+            let card_target = self.screens.iter().filter(|s| s.m.id == cs.m.id).chain(self.screens.iter().filter(|s| s.m.id != cs.m.id)).find_map(|s| {
+                let corner = s.card(&self.st).or_else(|| (self.st.cfg.alerts.card != Corner::Off && s.m.id == cs.m.id).then_some(self.st.cfg.alerts.card))?;
+                let card = crate::layout::corner(&self.st, s.ctx, corner, crate::views::size(&self.st, &self.gfx.shared, s.ctx, &What::Note));
+                let dx = (s.m.x - cs.m.x) as f32 / cs.scale;
+                let dy = (s.m.y - cs.m.y) as f32 / cs.scale;
+                let tx = card.cx() * (s.scale / cs.scale) + dx;
+                let ty = card.cy() * (s.scale / cs.scale) + dy;
+                Some((tx, ty))
+            });
+            if let Some((tx, ty)) = card_target {
+                return smooth_core::companion::notification_gaze_2d(cr.cx(), cr.cy(), tx, ty);
+            }
+            if let Some(pill) = cs.bar.iter().find(|b| b.0 == Island::Pill).map(|b| b.1.rect) {
+                return smooth_core::companion::notification_gaze_2d(cr.cx(), cr.cy(), pill.cx(), pill.cy());
+            }
         }
+        let pill_above = self.st.cfg.bar.edge == Edge::Bottom;
         let order = &self.st.cfg.bar.order;
         let comp_i = order.iter().position(|i| *i == Island::Companion);
         let pill_i = order.iter().position(|i| *i == Island::Pill);
@@ -5498,6 +5770,7 @@ impl App {
         let now_ms = self.started.elapsed().as_millis() as u64;
         let gaze = self.companion_pill_gaze();
         if let Some(reset_ms) = self.st.companion.on_notification(now_ms, gaze, self.st.cfg.companion.stickers) {
+            self.companion_play_sound(smooth_core::robot_sound::RobotCue::Notify, false);
             self.dirty |= topic::COMPANION;
             self.after(Tick::CompanionAnim, 36);
             self.later(Tick::CompanionReset, reset_ms);
@@ -5513,12 +5786,69 @@ impl App {
             return;
         }
         self.st.companion.react(mood, sticker, self.st.cfg.companion.stickers);
+        let cue = if sticker == Some(smooth_core::companion::Sticker::Idea) {
+            smooth_core::robot_sound::RobotCue::Idea
+        } else {
+            match mood {
+                smooth_core::companion::Mood::Angry => smooth_core::robot_sound::RobotCue::Grumpy,
+                smooth_core::companion::Mood::Surprised => smooth_core::robot_sound::RobotCue::Surprised,
+                smooth_core::companion::Mood::Curious => smooth_core::robot_sound::RobotCue::Curious,
+                smooth_core::companion::Mood::Sleepy => smooth_core::robot_sound::RobotCue::Sleepy,
+                smooth_core::companion::Mood::Giggle => smooth_core::robot_sound::RobotCue::Giggle,
+                _ => smooth_core::robot_sound::RobotCue::Happy,
+            }
+        };
+        self.companion_play_sound(cue, false);
         self.dirty |= topic::COMPANION;
         self.later(Tick::CompanionReset, ms);
     }
 
+    /// Returns `true` while Dual Snake is actively playing and has exclusive priority over the robot's eyes.
+    fn snake_has_gaze(&self) -> bool {
+        self.panel() == Some(&What::Companion) && self.st.companion_mode == CompanionMode::Snake && self.st.snake.is_playing()
+    }
+
+    /// Tracks the global Windows cursor intermittently in short, natural bursts when the robot
+    /// feels like paying attention — never staring continuously at the mouse across apps.
+    fn companion_gaze_poll(&mut self) {
+        if !self.visible || self.game || self.snake_has_gaze() || self.st.cfg.bar.zone(Island::Companion).is_none() || !self.st.cfg.companion.follow_mouse || self.st.companion.is_sleeping() {
+            return;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let pos = util::cursor();
+        let moved = pos != self.last_gaze_cursor;
+        if moved {
+            self.last_gaze_cursor = pos;
+        }
+        match self.st.companion.poll_cursor_watch(now_ms, moved) {
+            smooth_core::companion::CursorWatch::Follow => {
+                if moved {
+                    if let Some(n) = self.screens.iter().position(|s| s.bar.iter().any(|b| b.0 == Island::Companion)) {
+                        let (px, py) = self.screens[n].desktop_point(pos.0, pos.1);
+                        self.companion_look_at(n, px, py);
+                    }
+                }
+                self.after(Tick::CompanionGaze, 75);
+            }
+            smooth_core::companion::CursorWatch::Relax => {
+                if !self.st.companion.is_busy() {
+                    let (gx, gy) = self.st.companion.pick_relax_gaze();
+                    self.st.companion.start_wander_gaze(gx, gy);
+                    self.dirty |= topic::COMPANION;
+                    if !self.waiting(Tick::CompanionAnim) {
+                        self.after(Tick::CompanionAnim, 45);
+                    }
+                }
+                self.after(Tick::CompanionGaze, 600);
+            }
+            smooth_core::companion::CursorWatch::Ignore => {
+                self.after(Tick::CompanionGaze, 600);
+            }
+        }
+    }
+
     pub fn companion_look_at(&mut self, screen: usize, x: f32, y: f32) {
-        if self.st.cfg.bar.zone(Island::Companion).is_none() {
+        if self.st.cfg.bar.zone(Island::Companion).is_none() || self.snake_has_gaze() {
             return;
         }
         if self.st.companion.dragging
@@ -5539,15 +5869,16 @@ impl App {
         {
             return;
         }
-        let Some((_, surf)) = self.screens.get(screen).and_then(|s| s.bar.iter().find(|b| b.0 == Island::Companion)) else { return };
+        let Some(surf_rect) = self.screens.get(screen).and_then(|s| s.bar.iter().find(|b| b.0 == Island::Companion)).map(|(_, surf)| surf.rect) else { return };
         if self.st.companion.is_sleeping() {
-            if !surf.rect.contains(x, y) && util::idle_ms() >= smooth_core::companion::WAKE_ACTIVITY_MS {
+            if !surf_rect.contains(x, y) && util::idle_ms() >= smooth_core::companion::WAKE_ACTIVITY_MS {
                 return;
             }
             let base = self.companion_baseline();
             self.st.companion.wake_up(base);
+            self.companion_play_sound(smooth_core::robot_sound::RobotCue::Wake, false);
             if self.st.cfg.companion.follow_mouse {
-                let (gx, gy) = smooth_core::companion::gaze_towards(x, y, surf.rect.cx(), surf.rect.cy());
+                let (gx, gy) = smooth_core::companion::gaze_towards(x, y, surf_rect.cx(), surf_rect.cy());
                 self.st.companion.look_at(gx, gy);
             }
             self.companion_ensure_pulse();
@@ -5558,9 +5889,9 @@ impl App {
         if !self.st.cfg.companion.follow_mouse {
             return;
         }
-        let (gx, gy) = smooth_core::companion::gaze_towards(x, y, surf.rect.cx(), surf.rect.cy());
+        let (gx, gy) = smooth_core::companion::gaze_towards(x, y, surf_rect.cx(), surf_rect.cy());
         self.st.companion.look_at(gx, gy);
-        if !self.st.companion.is_busy() && surf.rect.contains(x, y) && self.st.companion.mood == smooth_core::companion::Mood::Calm && self.st.cfg.companion.reactions {
+        if !self.st.companion.is_busy() && surf_rect.contains(x, y) && self.st.companion.mood == smooth_core::companion::Mood::Calm && self.st.cfg.companion.reactions {
             self.st.companion.mood = smooth_core::companion::Mood::Curious;
             self.later(Tick::CompanionReset, 1400);
         }
@@ -5579,6 +5910,7 @@ impl App {
         if !self.st.companion.wake_on_activity(util::idle_ms(), base) {
             return;
         }
+        self.companion_play_sound(smooth_core::robot_sound::RobotCue::Wake, false);
         if self.st.cfg.companion.follow_mouse {
             let (cx, cy) = util::cursor();
             if let Some((s, r)) = self.screens.iter().find_map(|s| s.bar.iter().find(|b| b.0 == Island::Companion).map(|b| (s, b.1.rect))) {
@@ -5597,7 +5929,7 @@ impl App {
         if self.st.cfg.bar.zone(Island::Companion).is_none() || !self.visible || self.game || self.st.companion.is_sleeping() {
             return;
         }
-        if self.st.companion.is_busy() {
+        if self.st.companion.is_busy() || self.snake_has_gaze() {
             let delay = self.st.companion.next_interval_ms();
             self.after(Tick::CompanionPulse, delay);
             return;
@@ -5609,6 +5941,7 @@ impl App {
         if music_now && self.st.cfg.companion.reactions && util::idle_ms() < sleep_at {
             let now_ms = self.started.elapsed().as_millis() as u64;
             if let Some(reset_ms) = self.st.companion.maybe_mid_song_dance(now_ms, self.st.cfg.companion.stickers) {
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Dance, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, reset_ms);
@@ -5624,6 +5957,7 @@ impl App {
                     self.st.companion.sticker = Some(Sticker::Sleep);
                     self.later(Tick::CompanionReset, 3000);
                 }
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Sleepy, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 return;
@@ -5639,7 +5973,10 @@ impl App {
                 self.after(Tick::CompanionAnim, 45);
             }
             Pulse::GlanceCursor => {
+                let now_ms = self.started.elapsed().as_millis() as u64;
+                self.st.companion.start_cursor_watch(now_ms);
                 let (cx, cy) = util::cursor();
+                self.last_gaze_cursor = (cx, cy);
                 if let Some((s, r)) = self.screens.iter().find_map(|s| s.bar.iter().find(|b| b.0 == Island::Companion).map(|b| (s, b.1.rect))) {
                     let (px, py) = s.desktop_point(cx, cy);
                     let (gx, gy) = smooth_core::companion::gaze_towards(px, py, r.cx(), r.cy());
@@ -5651,9 +5988,11 @@ impl App {
                     self.dirty |= topic::COMPANION;
                     self.after(Tick::CompanionAnim, 45);
                 }
+                self.cancel(Tick::CompanionGaze);
+                self.after(Tick::CompanionGaze, 75);
             }
             Pulse::LookAround(gx, gy) => {
-                self.st.companion.look_at(gx, gy);
+                self.st.companion.start_wander_gaze(gx, gy);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
             }
@@ -5662,6 +6001,7 @@ impl App {
             }
             Pulse::WarmSmile(with_sticker) => {
                 let reset_ms = self.st.companion.start_smile(with_sticker, self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Happy, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, reset_ms);
@@ -5669,36 +6009,42 @@ impl App {
             Pulse::CuriousTilt(dir) => {
                 self.st.companion.look_at(dir * 0.72, -0.22);
                 self.st.companion.react(Mood::Curious, None, self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Curious, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, 2200);
             }
             Pulse::Giggle => {
                 let reset_ms = self.st.companion.start_giggle(self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Giggle, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, reset_ms);
             }
             Pulse::ScanAround => {
                 let reset_ms = self.st.companion.start_scan();
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Scan, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, reset_ms);
             }
             Pulse::DrowsyMoment => {
                 let reset_ms = self.st.companion.start_drowsy(self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Sleepy, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, reset_ms);
             }
             Pulse::Yawn => {
                 let reset_ms = self.st.companion.start_yawn(self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Sleepy, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, reset_ms);
             }
             Pulse::NodOff => {
                 let reset_ms = self.st.companion.start_nod_off(self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Sleepy, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, reset_ms);
@@ -5706,6 +6052,7 @@ impl App {
             Pulse::SurprisedGlance(dir) => {
                 self.st.companion.look_at(dir * 0.85, -0.30);
                 self.st.companion.react(Mood::Surprised, None, self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Surprised, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, 1650);
@@ -5713,12 +6060,14 @@ impl App {
             Pulse::SparkIdea => {
                 self.st.companion.look_at(0.18, -0.38);
                 self.st.companion.react(Mood::Curious, Some(Sticker::Idea), self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Idea, false);
                 self.dirty |= topic::COMPANION;
                 self.after(Tick::CompanionAnim, 45);
                 self.later(Tick::CompanionReset, 2200);
             }
             Pulse::PlayfulWink => {
                 self.st.companion.react(Mood::Wink, Some(Sticker::Sparkle), self.st.cfg.companion.stickers);
+                self.companion_play_sound(smooth_core::robot_sound::RobotCue::Happy, false);
                 self.dirty |= topic::COMPANION;
                 self.later(Tick::CompanionReset, 1800);
             }
@@ -5749,7 +6098,8 @@ impl App {
         self.st.companion.speak_step = 0;
         self.st.companion.idle_anim_step = 0;
         if recenter {
-            self.st.companion.target_gaze = (0.0, 0.0);
+            let (gx, gy) = self.st.companion.pick_relax_gaze();
+            self.st.companion.start_wander_gaze(gx, gy);
         }
         if !self.st.companion.is_sleeping() {
             self.st.companion.mood = self.companion_baseline();
@@ -5881,6 +6231,7 @@ impl App {
         tray::stop();
         smooth_platform::indicator::stop();
         self.tray_hover.end();
+        self.dimmers.clear();
         self.screens.clear();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
@@ -5890,6 +6241,52 @@ impl App {
 
     // For the parts of the program that live in other files.
 
+    /// Persistent monitor key used for saving per-monitor software dimming levels.
+    pub fn software_key(&self, monitor: isize, fallback: &str) -> String {
+        self.st.displays.iter().find(|d| d.monitor == monitor).map(|d| d.key.clone()).unwrap_or_else(|| fallback.to_string())
+    }
+    /// Applies current software-dimming levels to click-through per-monitor overlay windows (Twinkle Tray style).
+    pub fn sync_dimmers(&mut self) {
+        let mut active = Vec::new();
+        for s in self.st.screens.iter().filter(|s| s.software) {
+            if let Some(m) = self.all_monitors.iter().find(|m| m.id == s.monitor) {
+                active.push(os::dimmer::Target { monitor: s.monitor, bounds: (m.x, m.y, m.w, m.h), level: s.level });
+            }
+        }
+        self.dimmers.sync(&active);
+    }
+    /// Saves software-dimming levels for non-100% monitors into `settings.toml`.
+    pub fn persist_software_levels(&mut self) {
+        let updates: Vec<(String, u8)> = self
+            .st
+            .screens
+            .iter()
+            .filter(|s| s.software)
+            .map(|s| {
+                let key = self.software_key(s.monitor, &s.name);
+                let pct = (s.level * 100.0).round().clamp(10.0, 100.0) as u8;
+                (key, pct)
+            })
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        let changed = updates.iter().any(|(k, pct)| {
+            let saved = self.st.cfg.quick.software_levels.get(k).copied().unwrap_or(100);
+            saved != *pct
+        });
+        if changed {
+            self.set(move |c| {
+                for (k, pct) in updates {
+                    if pct >= 100 {
+                        c.quick.software_levels.remove(&k);
+                    } else {
+                        c.quick.software_levels.insert(k, pct);
+                    }
+                }
+            });
+        }
+    }
     pub fn link_host(&self) -> isize {
         self.host
     }

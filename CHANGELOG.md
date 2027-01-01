@@ -3,6 +3,22 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.1
+
+### New
+
+- **Living Companion Voice**: Procedural pure-Rust voice synthesizer with 24 expressive categories and 126 distinct non-repeating phrases, subtle organic pitch/tempo/warmth variation, Mute toggle (right-click menu, Settings → Companion, and chat commands), volume slider, and smart auto-mute during Do Not Disturb, fullscreen games/media, sleep, screen sharing, and Focus mode (except the Focus completion chime).
+- **Single Robot Across Displays**: The Companion now lives on a single screen (primary by default, never duplicated across bars). Drag it directly off any bar to float, drop it back onto any taskbar to dock (even while **Lock the layout** is enabled), or drag it and its chat window across monitors.
+- **Software Dimming Overlay (Twinkle Tray style)**: Monitors without safe DDC/CI brightness control (including modern Samsung Odyssey models whose firmware powers off on VCP `0x10`) automatically fall back to a lightweight, click-through, capture-excluded black overlay with per-monitor saved levels and a **10%** safety floor, plus an **External monitor brightness** toggle in Settings → Quick settings.
+- **Natural 2D Gaze & Micro-Saccades**: The Companion tracks the global cursor across apps and screens in brief, intermittent bursts when it feels like paying attention, looks around organically with subtle human-like micro-saccades between reactions, glances in true 2D (up, down, left, right, diagonal) toward notification cards, and locks exclusively onto its snake during Dual Snake.
+
+### Fixed
+
+- Restored fullscreen OSD popups for keyboard language switches, volume, brightness, and media playback shortcuts.
+- Fixed reversed game win/loss vocalizations so they match the robot's own reactions across all five mini-games.
+- Made game robot voices react organically instead of playing fixed sound effects on every dice roll or routine move (especially in Parchís).
+- Restored the Quick Settings master brightness slider across multiple monitors while keeping unsupported external displays safely on software dimming.
+
 ## 0.8.0
 
 ### New

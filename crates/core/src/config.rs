@@ -371,6 +371,10 @@ pub struct CompanionCfg {
     pub stickers: bool,
     /// Automatically react to music, focus sessions, notifications, and idle time.
     pub reactions: bool,
+    /// Play gentle procedural synth sounds for robot reactions and mini-games (`false` = muted).
+    pub sounds: bool,
+    /// Companion synth sound volume (`10..=100`).
+    pub sound_volume: u8,
     /// Colour palette for the companion's vector eyes.
     pub style: CompanionStyle,
     /// AI backend provider (`BuiltIn` offline agent by default, or Ollama / Gemini / OpenAI-compatible).
@@ -397,6 +401,8 @@ pub struct CompanionCfg {
     /// Optional saved logical position of the floating companion chat window.
     pub panel_x: Option<f32>,
     pub panel_y: Option<f32>,
+    /// Persistent monitor key hosting the single Companion robot (`None` = primary screen).
+    pub screen: Option<String>,
 }
 
 impl Default for CompanionCfg {
@@ -405,6 +411,8 @@ impl Default for CompanionCfg {
             follow_mouse: true,
             stickers: true,
             reactions: true,
+            sounds: true,
+            sound_volume: 55,
             style: CompanionStyle::Accent,
             provider: CompanionProvider::BuiltIn,
             model: String::new(),
@@ -419,6 +427,7 @@ impl Default for CompanionCfg {
             float_y: -1.0,
             panel_x: None,
             panel_y: None,
+            screen: None,
         }
     }
 }
@@ -1008,6 +1017,10 @@ pub struct QuickCfg {
     pub percent: bool,
     /// The brightness slider sets every screen, and not only the one it is on.
     pub all_screens: bool,
+    /// Allow DDC/CI brightness control for external (non-HDR) monitors.
+    pub external_brightness: bool,
+    /// Saved software-dimming levels (`10..=100`) per persistent monitor key (Twinkle Tray fallback).
+    pub software_levels: std::collections::BTreeMap<String, u8>,
     /// Play the sound of Windows when the volume slider is let go.
     pub chime: bool,
     /// What can be pulled out, while there is something.
@@ -1015,6 +1028,10 @@ pub struct QuickCfg {
 }
 
 impl QuickCfg {
+    /// Returns the saved software-dimming brightness (`0.10..=1.0`), defaulting to `1.0`.
+    pub fn software_level(&self, key: &str) -> f32 {
+        self.software_levels.get(key).map_or(1.0, |v| (*v).clamp(10, 100) as f32 / 100.0)
+    }
     pub fn toggle(&mut self, t: Tile) {
         if self.tiles.contains(&t) {
             self.tiles.retain(|x| *x != t);
@@ -1292,6 +1309,8 @@ impl Default for QuickCfg {
             tiles: vec![Network, Bluetooth, Sound, Power, Quiet, Focus, Theme, Screenshot, ColourPicker, NightLight, Cast, Accessibility],
             percent: false,
             all_screens: false,
+            external_brightness: true,
+            software_levels: Default::default(),
             chime: false,
             drives: true,
         }
@@ -1886,6 +1905,7 @@ mod tests {
         c.companion.hide_from_capture = true;
         c.companion.float_x = 320.0;
         c.companion.panel_x = Some(280.0);
+        c.companion.screen = Some("display-2".into());
         c.bar.put(Island::Phone, Some(Zone::Middle));
         assert!(c.reads_notifications());
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);

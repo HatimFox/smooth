@@ -398,11 +398,22 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             let float = cfg.floating;
             let pass = cfg.click_through;
             let hide_cap = cfg.hide_from_capture;
+            let muted = !cfg.sounds;
             vec![
                 i(g::MESSAGE, tr("Open chat"), Act::Toggle(What::Companion)),
                 i(g::GAMEPAD, tr("Play games"), Act::CompanionOpenGames),
                 i(g::BOLT, tr("Say hi"), Act::CompanionPet),
                 None,
+                i(
+                    if muted { g::CHECK } else { g::MUTE },
+                    tr("Mute sounds"),
+                    Act::Set(std::rc::Rc::new(move |c| {
+                        c.companion.sounds = muted;
+                        if !muted {
+                            smooth_platform::sound::stop();
+                        }
+                    })),
+                ),
                 i(
                     if float { g::CHECK } else { NONE },
                     tr("Float on screen"),
